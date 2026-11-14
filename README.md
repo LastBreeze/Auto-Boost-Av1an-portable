@@ -170,8 +170,6 @@ Located in the `extras\` folder:
 - **`add-subtitles.bat`** — Adds subtitle tracks to any MKV file.
 - **`compress-folders.bat`** — On Windows 10/11, NTFS-compresses the VapourSynth and tools folders, saving roughly 60% disk space.
 
-The `prefilter\` folder contains scripts for sources that need denoising, debanding, or downscaling before encoding.
-
 ---
 
 ## 🛠️ Troubleshooting
