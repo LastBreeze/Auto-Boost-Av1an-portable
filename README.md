@@ -27,7 +27,15 @@ Linux fork: [Auto-Boost-Av1an-Linux](https://github.com/abdalrahmanx9/Auto-Boost
 - **AVX-512 support** — optional faster encoding on supported Intel and AMD CPUs
 - **Zones support** — per-scene encoding overrides using a `zones.txt` file
 
----
+## 🆚 Auto-Boost-Av1an vs Auto-Boost-Essential
+
+Looking for Trix's original untouched script in a portable package? [Auto-Boost-Essential-portable](https://github.com/LastBreeze/Auto-Boost-Essential-portable) packages it with batch processing, a prefilter folder and audio encoding. Auto-Boost-Av1an keeps that same drop-in-and-go workflow and adds more on top:
+
+- **Av1an-powered** — chunked, parallel encoding, with the worker count set for you by a first-run hardware benchmark
+- **Two encoding modes** — Auto-Boost (an SSIMU2 scan of every scene, then bits go where they're needed) or Av1an Direct (a single pass with SVT-AV1-PSY's psy tuning, for a faster turnaround)
+- **Encoder fork choice** — `5fish`, `essential`, `hdr`, or your own `custom` build
+- **Zones** — per-scene overrides, auto-matched by episode (`s01e01-zones.txt`)
+- **More source handling** — Auto-crop, BT.709/BT.601 detection, resizing, filtering available
 
 ## 🚀 Quick Start
 
