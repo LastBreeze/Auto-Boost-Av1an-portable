@@ -1,7 +1,7 @@
 import os
 import re
 
-CONDOR_EXE_NAME = "condor.exe"
+AV1AN_EXE_NAME = "av1an.exe"
 AV1AN_DIR_NAME = "av1an"
 
 # The CPU build menu, and the cputarget= value each option stores in
@@ -9,7 +9,7 @@ AV1AN_DIR_NAME = "av1an"
 ARCH_BY_CHOICE = {"1": "znver2", "2": "x86-64-v3", "3": "avx512"}
 CHOICE_BY_ARCH = {arch: choice for choice, arch in ARCH_BY_CHOICE.items()}
 
-# Metrics Condor measures through the vship plugin (com.lumen.vship). These are
+# Metrics Av1an measures through the vship plugin (com.lumen.vship). These are
 # the ones that need a GPU backend, because tools\vs-hip ships a separate NVIDIA,
 # AMD and Vulkan build and only one of them may be active at a time. The backend
 # is never asked for here: the generated .bat runs tools\ssimu2-workercount.py -
@@ -19,8 +19,8 @@ CHOICE_BY_ARCH = {arch: choice for choice, arch in ARCH_BY_CHOICE.items()}
 VSHIP_METRICS = ("ssimulacra2", "butteraugli", "cvvdp")
 
 # Written by tools\ssimu2-workercount.py. Only its tool=/variant= lines matter
-# to Condor; the worker counts in it belong to the Auto-Boost metrics pass, and
-# Condor's worker count is asked for in STEP 8 instead.
+# to Av1an; the worker counts in it belong to the Auto-Boost metrics pass, and
+# Av1an's worker count is asked for in STEP 8 instead.
 SSIMU2_CONFIG_NAME = "workercount-ssimu2.txt"
 
 # Per metric: (default target, low bound, high bound, higher_is_better).
@@ -32,10 +32,20 @@ METRIC_RANGES = {
     "butteraugli": ("1.0", 0.0, 20.0, False),
 }
 
-# The quantizer values Target Quality is allowed to search. Condor's own default
+# The quantizer values Target Quality is allowed to search. Av1an's own default
 # is 5-55, which spends probes on quantizers nothing at 1080p ever wants.
 DEFAULT_MIN_QUANTIZER = "12"
 DEFAULT_MAX_QUANTIZER = "45"
+
+# The target phase only searches for a CRF, so its test encodes run this many
+# presets faster than the final encode. TQ_SPEED in the .bat can be edited.
+TQ_SPEED_OFFSET = 2
+
+# Forks that ask the motion-compensated denoise question, and the flags it adds.
+# Same values as bat-builder.py's other modes.
+MC_DENOISE_FORKS = ("5fish", "tritium")
+MC_DENOISE_FLAGS = " --mc-denoise 1 --mc-denoise-tr 2 --mc-denoise-thsad 200"
+MAX_PRESET = 13
 
 
 def clear_screen():
@@ -140,26 +150,31 @@ def ask_int(prompt, default, low, high):
 
 def print_header():
     print("===============================================")
-    print("        Condor Batch Builder")
+    print("     Quality Target Batch Builder")
     print("===============================================\n")
     print("This tool will create a batch script that encodes your videos to a")
-    print("visual quality target instead of a fixed CRF. Condor measures each")
+    print("visual quality target instead of a fixed CRF. Av1an measures each")
     print("scene and picks the crf that hits the quality you asked for.\n")
     print("Just answer the questions below and your script will be ready to run.\n")
 
 
-def print_support_notes(condor_present):
+def print_support_notes(av1an_present):
     print("--------------------------------------------------------")
     print("  * There is no CRF setting. Target Quality chooses a crf")
     print("    per scene, and you set the quality target it aims for.")
-    if not condor_present:
+    if not av1an_present:
         print("")
-        print(f"  * WARNING: tools\\{AV1AN_DIR_NAME}\\{CONDOR_EXE_NAME} was not found.")
+        print(f"  * WARNING: tools\\{AV1AN_DIR_NAME}\\{AV1AN_EXE_NAME} was not found.")
         print("    Your install may be incomplete - try re-downloading the package.")
     print("")
 
 
-def build_batch_file(tools_dir, root_dir):
+def build_batch_file(tools_dir, root_dir, forced_workers=None):
+    """Ask the questions and write the .bat into the main folder.
+
+    Also run by bat-builder.py for its Quality Target option. forced_workers is
+    the worker count its rescale page already settled; it skips that question.
+    """
     clear_screen()
 
     # --- 1. Fork ---
@@ -178,16 +193,20 @@ def build_batch_file(tools_dir, root_dir):
     print("  3: hdr         -- Best for: HDR or SDR Live Action")
     print("                    Specifically designed to retain live action")
     print("                    detail and grain.\n")
-    print("  4: custom      -- For advanced users only.")
+    print("  4: tritium     -- Best for: Anime or Live Action")
+    print("                    Merges -HDR plus -Essential's scene detection")
+    print("                    and auto-tiling, with built-in denoising.")
+    print("                    The merger of forks. Made for tweakers.\n")
+    print("  5: custom      -- For advanced users only.")
     print("                    Use your own custom encoder binary.")
     print("                    Place SvtAv1EncApp.exe in:")
     print(f"                    tools\\{AV1AN_DIR_NAME}\\svt-av1 forks\\custom\n")
-    fork_choice = input("Select [1-4] (Press Enter for 1): ").strip()
-    fork_map = {"1": "5fish", "2": "essential", "3": "hdr", "4": "custom"}
+    fork_choice = input("Select [1-5] (Press Enter for 1): ").strip()
+    fork_map = {"1": "5fish", "2": "essential", "3": "hdr", "4": "tritium", "5": "custom"}
     fork = fork_map.get(fork_choice, "5fish")
 
     arch_value = "x86-64-v3"
-    if fork in ("5fish", "essential"):
+    if fork in ("5fish", "essential", "tritium"):
         print("\n--------------------------------------------------------")
         print("CPU Build")
         print("--------------------------------------------------------")
@@ -217,6 +236,34 @@ def build_batch_file(tools_dir, root_dir):
         arch_choice = input(f"Select [1/2/3] (Press Enter for {default_choice}): ").strip()
         arch_value = ARCH_BY_CHOICE.get(arch_choice, ARCH_BY_CHOICE[default_choice])
         save_arch(arch_value)
+    elif fork == "hdr":
+        print("\n--------------------------------------------------------")
+        print("CPU Build")
+        print("--------------------------------------------------------")
+        print("SVT-AV1-HDR comes in two versions, each built for a different")
+        print("type of processor. They both produce the same video - a matching")
+        print("build just encodes it faster.")
+        print("")
+        print("Picking one your processor cannot run makes the encode stop with")
+        print("an error rather than harm anything, so a faster build is worth a")
+        print("try. If it will not start, build the bat again and take option 1,")
+        print("which works on every modern computer.\n")
+        print("  1: x86-64-v3 / znver2 -- Works on any Intel or AMD processor")
+        print("                  from roughly 2015 onwards, tuned for AMD Ryzen")
+        print("                  3000 series and newer. The safe choice.\n")
+        print("  2: AVX-512   -- Fastest, but only on processors that support")
+        print("                  AVX-512. That means recent AMD Ryzen (5000")
+        print("                  and newer) or certain Intel chips. Only pick")
+        print("                  this if you have checked that yours does.\n")
+        saved_arch = read_saved_arch()
+        default_choice = "2" if saved_arch == "avx512" else "1"
+        if saved_arch:
+            print(f"Last time you chose {saved_arch} (option {default_choice}).\n")
+        arch_choice = input(f"Select [1/2] (Press Enter for {default_choice}): ").strip()
+        if arch_choice not in ("1", "2"):
+            arch_choice = default_choice
+        arch_value = "avx512" if arch_choice == "2" else "x86-64-v3"
+        save_arch(arch_value)
 
     denoise_value = "True" if fork == "5fish" else "False"
     if fork != "5fish":
@@ -226,7 +273,7 @@ def build_batch_file(tools_dir, root_dir):
     print("\n--------------------------------------------------------")
     print("STEP 2 OF 9: Choose a Quality Metric")
     print("--------------------------------------------------------")
-    print("This is the metric Condor uses to decide when a scene looks good")
+    print("This is the metric Av1an uses to decide when a scene looks good")
     print("enough. You give it a target score, and it searches for the")
     print("quantizer that lands on that score.\n")
     print("  1: SSIMULACRA2  -- DEFAULT. The established image quality metric.")
@@ -260,7 +307,7 @@ def build_batch_file(tools_dir, root_dir):
         print("LOWER numbers = higher quality + larger file size.\n")
 
     if metric == "ssimulacra2":
-        print("  Reference points (from this package's LQTC guidance):")
+        print("  Reference points:")
         print("    92 -- High fidelity. Anime reaches 90+ easily, so a 90 on")
         print("          anime buys you roughly what a 70 buys on live action.")
         print("    88 -- DEFAULT. High quality baseline.")
@@ -269,7 +316,7 @@ def build_batch_file(tools_dir, root_dir):
         print("  WARNING: Sensitivity climbs steeply at the top of the scale.")
         print("  Moving a target from 83 to 85 can double the output bitrate.\n")
     elif metric == "cvvdp":
-        print("  Reference points (from this package's LQTC guidance):")
+        print("  Reference points:")
         print("    9.84 -- High fidelity. A very fair target for high quality")
         print("            releases and a common choice for full movies.")
         print("    9.65 -- Good quality. What people often settle for on 1080p SDR.")
@@ -282,7 +329,7 @@ def build_batch_file(tools_dir, root_dir):
         print("    1.0 -- DEFAULT. A sensible starting point.")
         print("    2.0 -- Visibly cheaper, smaller files.\n")
 
-    print("These numbers are starting points, not settled values. Condor's")
+    print("These numbers are starting points, not settled values. Av1an's")
     print("scoring differs from other tools in this package, so encode one")
     print("episode, look at it, and adjust from there.\n")
     target = ask_number("Enter a quality target", default_target, low, high)
@@ -296,9 +343,9 @@ def build_batch_file(tools_dir, root_dir):
     print("search quick and stops one odd scene running away, but if a scene")
     print("cannot reach your target inside it, the range is what gets blamed.\n")
     print(f"  DEFAULT: {DEFAULT_MIN_QUANTIZER}-{DEFAULT_MAX_QUANTIZER}, which suits 1080p.")
-    print("  Condor's own default is 5-55, which spends probes on CRF values")
+    print("  Av1an's own default is 5-55, which spends probes on CRF values")
     print("  that nothing at this resolution ever wants.\n")
-    print("  Widen it if Condor reports it could not reach your target.\n")
+    print("  Widen it if Av1an reports it could not reach your target.\n")
     min_quantizer = ask_int("Enter the lowest CRF", DEFAULT_MIN_QUANTIZER, 0, 63)
     max_quantizer = ask_int("Enter the highest CRF", DEFAULT_MAX_QUANTIZER, int(min_quantizer) + 1, 63)
 
@@ -306,7 +353,7 @@ def build_batch_file(tools_dir, root_dir):
     print("\n--------------------------------------------------------")
     print("STEP 5 OF 9: Target Quality Profile")
     print("--------------------------------------------------------")
-    print("To find a CRF, Condor test-encodes part of each scene and")
+    print("To find a CRF, Av1an test-encodes part of each scene and")
     print("measures it. This decides how much of the scene it measures and")
     print("how it turns those frame scores into one number.\n")
     print("  1: fast     -- Measures 11 frames from the middle of the scene")
@@ -369,6 +416,8 @@ def build_batch_file(tools_dir, root_dir):
             fork_params = "--tune 0 --noise 4 --lp 3"
     elif fork == "5fish":
         fork_params = "--scd 0 --lineart-psy-bias 3 --texture-psy-bias 3 --hbd-mds 1 --lp 3"
+    elif fork == "tritium":
+        fork_params = "--lp 3"
     else:
         print("\n--------------------------------------------------------")
         print("STEP 6 OF 9: Encoder Parameters (custom fork)")
@@ -381,31 +430,64 @@ def build_batch_file(tools_dir, root_dir):
         fork_params = "--lp 3"
 
     # --- Grain synthesis: photon noise vs. the encoder's own film grain ---
-    # Condor builds the photon noise table itself, so --photon-noise belongs on
-    # the condor.exe command line and not in --params. tools\av1an\condor.txt is
+    # Av1an builds the photon noise table itself, so --photon-noise belongs on
+    # the av1an.exe command line and not in --params. tools\av1an\av1an.txt is
     # explicit that it must not be combined with the encoder's internal film
     # grain synthesis, so this is an either/or. The hdr fork settles its own
     # grain handling in STEP 6 above and is left out of this question.
     photon_noise = ""
     if fork != "hdr":
         print("\n--------------------------------------------------------")
-        print("Grain Synthesis")
+        print(f"Grain Synthesis ({fork} fork)")
         print("--------------------------------------------------------")
-        print("AV1 can rebuild grain during playback instead of spending")
-        print("bitrate encoding it. There are two ways to do that, and only")
-        print("one of them can be used at a time:\n")
-        print("  1: Photon noise -- DEFAULT. Condor generates a grain table")
-        print("     from a film ISO model and applies it. Fixed at ISO 200,")
-        print("     the recommended minimum, which is mostly there to stop")
-        print("     gradient banding in skies and dark scenes.\n")
-        print("  2: Film grain   -- The encoder synthesises its own grain")
-        print("     instead, at strength 6. Better suited to genuinely grainy")
-        print("     film sources. No photon noise is used in this mode.\n")
-        if input("Select [1/2] (Press Enter for 1, photon noise 200): ").strip() == "2":
+        print("AV1 grain synthesis adds a layer of grain to the video as it")
+        print("plays. This hides banding (the visible stripes that can appear")
+        print("in skies and dark scenes) and gives the encode a more natural")
+        print("look that more closely matches the source video.\n")
+        print("  1: Photon noise (default)")
+        print("     Adds the same light grain to every video. Use it for")
+        print("     clean or lightly grainy sources; choose 2 or 3 if your")
+        print("     source is visibly grainy.\n")
+        print("  2: Auto film grain -- for videos with visible grain.")
+        print("     The encoder measures how grainy your video is and adds")
+        print("     a matching amount of grain.\n")
+        print("  3: Manual film grain -- a fixed, medium amount of grain.")
+        print("     Same idea as 2, but the amount is always the same instead")
+        print("     of measured. Use it if 2 looks too strong or too weak.\n")
+        if fork == "custom":
+            print("  NOTE: Option 2 needs a custom build that accepts --film-grain -1.\n")
+        choice = input("Select [1/2/3] (Press Enter for 1, photon noise): ").strip()
+        if choice == "2":
+            fork_params += " --film-grain -1"
+            content += "-afg"
+        elif choice == "3":
             fork_params += " --film-grain 6"
             content += "-fg"
         else:
             photon_noise = "200"
+
+    # --- Motion-compensated denoise ---
+    if fork in MC_DENOISE_FORKS:
+        print("\n--------------------------------------------------------")
+        print(f"Motion-Compensated Denoise ({fork} fork)")
+        print("--------------------------------------------------------")
+        print("The encoder can denoise the video itself, comparing each frame")
+        print("with its neighbours so that real detail is kept while noise is")
+        print("removed.\n")
+        print("  1: Off (default)")
+        print("     Keep the video as it is. The safe choice if unsure.\n")
+        print("  2: On")
+        print("     Remove noise during the encode. Try it for noisy or")
+        print("     grainy videos.\n")
+        print("  NOTE: The target phase may count the removed noise as lost")
+        print("  quality and pick a lower CRF to make up for it, which makes")
+        print("  the file larger. For very grainy videos, Av1an Single Pass")
+        print("  is the better choice.\n")
+        if input("Select [1/2] (Press Enter for 1, off): ").strip() == "2":
+            fork_params += MC_DENOISE_FLAGS
+            content += "-mcd"
+            # The encoder's own denoise replaces the VapourSynth one.
+            denoise_value = "False"
 
     # --- 7. Preset speed ---
     print("\n--------------------------------------------------------")
@@ -437,8 +519,6 @@ def build_batch_file(tools_dir, root_dir):
     print("  WARNING: Presets faster than 4 are not recommended.")
     print("  They skip many of the tools designed to preserve")
     print("  quality while staying efficient, quality suffers.\n")
-    print("  Remember Target Quality test-encodes every scene before the")
-    print("  real encode starts, so a slow preset costs you twice here.\n")
     if fork == "5fish":
         print("  Quote from 5fish github repo:")
         print("  \"even if you have time to burn, as of right now, we")
@@ -448,32 +528,44 @@ def build_batch_file(tools_dir, root_dir):
         print("  often outperforms doing the full tests, and for this")
         print("  reason --preset 2 often gives a better result than")
         print("  --preset 0\"\n")
-    speed = ask_int("Enter a preset speed", "4", 0, 13)
+    print("  NOTE: Before the real encode, the target phase test-encodes")
+    print("  every scene to find its CRF. To save time, that phase raises")
+    print(f"  the preset you pick by {TQ_SPEED_OFFSET}. For example:")
+    print("    FINAL_SPEED=4  (the real encode)")
+    print(f"    TQ_SPEED={4 + TQ_SPEED_OFFSET}     (the target phase)")
+    print("  To set the TQ speed yourself, open the finished .bat file in")
+    print("  Notepad++ and edit the TQ_SPEED value.\n")
+    speed = ask_int("Enter a preset speed", "4", 0, MAX_PRESET)
+    tq_speed = min(int(speed) + TQ_SPEED_OFFSET, MAX_PRESET)
 
     # --- 8. Worker count ---
-    suggested = suggested_worker_count()
-    print("\n--------------------------------------------------------")
-    print("STEP 8 OF 9: Worker Count")
-    print("--------------------------------------------------------")
-    print("The video is split into scenes and several scenes are encoded")
-    print("at the same time. Each worker is one encoder running in parallel,")
-    print("so this is really a dial for how hard your CPU is pushed.\n")
-    print("  Too few  -- Your CPU sits idle and the encode takes longer")
-    print("              than it needs to.")
-    print("  Too many -- Your CPU is oversaturated, the machine becomes")
-    print("              unusable, and you can run out of RAM.\n")
-    print(f"  This machine reports {os.cpu_count() or 'an unknown number of'} logical cores,")
-    print(f"  so {suggested} is a reasonable starting point.\n")
-    print("Tip: Task Manager is not accurate for CPU percent used. Use HWiNFO.")
-    print("If CPU usage is low, raise this. If the machine is unusable or you")
-    print("hit out-of-memory errors, lower it.\n")
-    print("Leave this blank to let Condor benchmark the worker count itself on")
-    print("every run, which costs time up front but adapts to the machine.\n")
-    workers = input(f"Enter a worker count (Press Enter for {suggested}, or 0 to let Condor decide): ").strip()
-    if workers == "0":
-        workers = ""
-    elif not workers.isdigit() or int(workers) < 1:
-        workers = str(suggested)
+    if forced_workers:
+        workers = str(forced_workers)
+        print(f"\nWorker count: {workers}, from the rescale page.")
+    else:
+        suggested = suggested_worker_count()
+        print("\n--------------------------------------------------------")
+        print("STEP 8 OF 9: Worker Count")
+        print("--------------------------------------------------------")
+        print("The video is split into scenes and several scenes are encoded")
+        print("at the same time. Each worker is one encoder running in parallel,")
+        print("so this is really a dial for how hard your CPU is pushed.\n")
+        print("  Too few  -- Your CPU sits idle and the encode takes longer")
+        print("              than it needs to.")
+        print("  Too many -- Your CPU is oversaturated, the machine becomes")
+        print("              unusable, and you can run out of RAM.\n")
+        print(f"  This machine reports {os.cpu_count() or 'an unknown number of'} logical cores,")
+        print(f"  so {suggested} is a reasonable starting point.\n")
+        print("Tip: Task Manager is not accurate for CPU percent used. Use HWiNFO.")
+        print("If CPU usage is low, raise this. If the machine is unusable or you")
+        print("hit out-of-memory errors, lower it.\n")
+        print("Leave this blank to let Av1an benchmark the worker count itself on")
+        print("every run, which costs time up front but adapts to the machine.\n")
+        workers = input(f"Enter a worker count (Press Enter for {suggested}, or 0 to let Av1an decide): ").strip()
+        if workers == "0":
+            workers = ""
+        elif not workers.isdigit() or int(workers) < 1:
+            workers = str(suggested)
 
     # --- 9. Auto crop / HDR / interface ---
     print("\n--------------------------------------------------------")
@@ -491,12 +583,12 @@ def build_batch_file(tools_dir, root_dir):
     print("\n--------------------------------------------------------")
     print("HDR Handling")
     print("--------------------------------------------------------")
-    if fork == "hdr":
+    if fork in ("hdr", "tritium"):
         print("How should HDR source content be handled?\n")
         print("  1: Auto detect SDR/HDR content")
         print("     MediaInfo detects each source. SDR sources get standard")
         print("     BT.709/BT.601 color settings. HDR sources automatically get")
-        print("     matching SVT-AV1-HDR color settings -- HDR stays HDR.\n")
+        print("     matching HDR color settings -- HDR stays HDR.\n")
     else:
         print("This fork is intended for SDR output. If an HDR source is")
         print("dropped into video-input, how should it be handled?\n")
@@ -514,10 +606,10 @@ def build_batch_file(tools_dir, root_dir):
     print("Interface Mode")
     print("--------------------------------------------------------")
     print("How much information do you want to see while encoding?\n")
-    print("  1: Default mode -- Condor's own progress interface")
+    print("  1: Default mode -- Av1an's own progress interface")
     print("     Recommended for new users.\n")
     print("  2: Verbose mode -- Show me everything")
-    print("     Adds --verbose to Condor and logs a great deal more.\n")
+    print("     Adds --verbose to Av1an and logs a great deal more.\n")
     verbose_value = "--verbose" if input("Select [1/2] (Press Enter for 1): ").strip() == "2" else "--no-verbose"
 
     # --- Build the encoder parameter string ---
@@ -530,14 +622,14 @@ def build_batch_file(tools_dir, root_dir):
     autocrop_suffix = "-autocrop" if use_autocrop else ""
     tonemap_suffix = "-tonemap" if tonemap_value == "True" else ""
     output_filename = (
-        f"condor-{content}-{metric}-{target}-p{speed}{autocrop_suffix}{tonemap_suffix}.bat"
+        f"batbuilder-target-{content}-{metric}-{target}-p{speed}{autocrop_suffix}{tonemap_suffix}.bat"
     )
 
     script = "@echo off\n"
     script += ":: Notepad++ is suggested for editing this file.\n"
-    script += ":: This batch file uses condor-dispatch.py to call condor.exe in tools\\av1an.\n"
-    script += ":: Condor is a fork of Av1an. Scene detection still comes from this package\n"
-    script += ":: (Progressive-Scene-Detection.py); Condor is run with --skip-scd and the\n"
+    script += ":: This batch file uses condor-dispatch.py to call av1an.exe in tools\\av1an.\n"
+    script += ":: Scene detection comes from this package (see the bottom of settings.txt);\n"
+    script += ":: av1an.exe is run with --skip-scd and the\n"
     script += ":: detected scenes are written into its config instead.\n"
     script += f'set "condor_params={condor_params}"\n'
     script += ":: Do not add --crf here: Target Quality chooses a quantizer per scene.\n"
@@ -545,19 +637,25 @@ def build_batch_file(tools_dir, root_dir):
     script += ":: the dispatcher adds those per file from MediaInfo.\n"
     script += ":: Do not add --photon-noise here either; it goes in PHOTON_NOISE below.\n"
     script += f'set "PHOTON_NOISE={photon_noise}"\n'
-    script += ":: PHOTON_NOISE is an ISO strength passed to condor.exe itself, not to the encoder:\n"
-    script += ":: Condor generates the grain table and applies it. 200 is the recommended minimum.\n"
+    script += ":: PHOTON_NOISE is an ISO strength passed to av1an.exe itself, not to the encoder:\n"
+    script += ":: Av1an generates the grain table and applies it. 200 is the recommended minimum.\n"
     script += ":: Leave it empty when condor_params uses the encoder's own --film-grain instead.\n"
-    script += ":: condor.txt is explicit that the two must not be combined.\n"
+    script += ":: av1an.txt is explicit that the two must not be combined.\n"
     script += f'set "FINAL_SPEED={speed}"\n'
+    script += f'set "TQ_SPEED={tq_speed}"\n'
+    script += ":: TQ_SPEED is the preset of the target phase: the test encodes that search for\n"
+    script += f":: each scene's quantizer. It is written {TQ_SPEED_OFFSET} presets faster than FINAL_SPEED to save time.\n"
+    script += ":: Edit it by hand to change that. Set it equal to FINAL_SPEED to search at the\n"
+    script += ":: same speed as the real encode, which matches it more closely but is slower.\n"
+    script += ":: Every other setting in condor_params is used for the test encodes as written.\n"
     script += f'set "fork={fork}"\n'
-    script += ":: example forks: 5fish, essential, hdr, custom\n"
+    script += ":: example forks: 5fish, essential, hdr, tritium, custom\n"
     script += f'set "DENOISE={denoise_value}"\n'
     script += ":: DENOISE updates denoise=True/False in settings.txt before dispatch. 5fish defaults to True; all other forks default to False.\n"
     script += f'set "ARCH={arch_value}"\n'
     script += ":: ARCH picks the CPU build of the encoder: x86-64-v3 (any modern CPU),\n"
     script += ":: znver2 (AMD Ryzen 3000+), avx512 (only CPUs with AVX-512).\n"
-    script += ":: A fork without that build falls back to x86-64-v3. The hdr fork is x86-64-v3 only.\n"
+    script += ":: A fork without that build falls back to x86-64-v3. The hdr fork has x86-64-v3 (znver2) and avx512 builds.\n"
     script += f'set "tonemap={tonemap_value}"\n'
     script += ":: tonemap=True converts HDR sources to SDR (BT.709) via libplacebo inside the VapourSynth script (uses GPU).\n"
     script += f'set "METRIC={metric}"\n'
@@ -567,7 +665,7 @@ def build_batch_file(tools_dir, root_dir):
     script += f'set "MIN_QUANTIZER={min_quantizer}"\n'
     script += f'set "MAX_QUANTIZER={max_quantizer}"\n'
     script += ":: MIN/MAX_QUANTIZER limit which quantizers the search may pick from.\n"
-    script += ":: Widen them if Condor reports it could not reach your target.\n"
+    script += ":: Widen them if Av1an reports it could not reach your target.\n"
     script += f'set "TARGET_PROFILE={target_profile}"\n'
     script += ":: TARGET_PROFILE options: fast (11 middle frames, mean), standard (middle 25 percent, RMS),\n"
     script += ":: slow (whole scene, 10th percentile).\n"
@@ -583,9 +681,9 @@ def build_batch_file(tools_dir, root_dir):
     script += ":: CONCAT options: mkvmerge, ffmpeg, ivf.\n"
     script += f'set "WORKERS={workers}"\n'
     script += ":: WORKERS is how many scenes encode at the same time (CPU saturation).\n"
-    script += ":: Leave it empty to let Condor benchmark the worker count itself on every run.\n"
+    script += ":: Leave it empty to let Av1an benchmark the worker count itself on every run.\n"
     script += f'set "VERBOSE={verbose_value}"\n'
-    script += ":: VERBOSE=--verbose turns on Condor's verbose output and logging.\n\n"
+    script += ":: VERBOSE=--verbose turns on Av1an's verbose output and logging.\n\n"
 
     script += "del tools\\bat*.txt\n"
     script += "move *.mkv video-input\nmove *.mp4 video-input\nmove *.m2ts video-input\n"
@@ -594,10 +692,10 @@ def build_batch_file(tools_dir, root_dir):
 
     script += ":: --- STEP 0A: CREATE BATCH MARKER ---\necho.\ntype NUL > \"tools\\bat-used-%~nx0.txt\"\n\n"
     script += ":: --- STEP 0B: SET TEMP PATH ---\n"
-    script += "set \"PATH=%~dp0VapourSynth;%~dp0tools\\av1an;%~dp0tools\\MKVToolNix;%PATH%\"\n\n"
-    script += ":: --- STEP 0C: POINT CONDOR AT VAPOURSYNTH ---\n"
-    script += ":: Condor decodes through VSScript rather than vspipe and finds the DLL through\n"
-    script += ":: this variable. Without it Condor exits with \"VSScript API not available\".\n"
+    script += "set \"PATH=%~dp0VapourSynth;%~dp0tools\\av1an;%~dp0tools\\ssimu2_bench_temp;%~dp0tools\\MKVToolNix;%PATH%\"\n\n"
+    script += ":: --- STEP 0C: POINT AV1AN AT VAPOURSYNTH ---\n"
+    script += ":: Av1an decodes through VSScript rather than vspipe and finds the DLL through\n"
+    script += ":: this variable. Without it Av1an exits with \"VSScript API not available\".\n"
     script += "set \"VSSCRIPT_PATH=%~dp0VapourSynth\\VSScript.dll\"\n\n"
 
     # No encode worker count benchmark here: WORKERS was chosen in the builder.
@@ -614,10 +712,13 @@ def build_batch_file(tools_dir, root_dir):
         script += "    echo -------------------------------------------------------------------------------\n"
         script += "    echo Benchmarking NVIDIA, AMD, Vulkan and CPU. This runs once.\n"
         script += "    \"VapourSynth\\python.exe\" \"tools\\ssimu2-workercount.py\"\n"
+        script += ") else if not exist \"tools\\av1an\\libvship.dll\" (\n"
+        script += "    \"VapourSynth\\python.exe\" \"tools\\ssimu2-workercount.py\" --sync-condor-libvship\n"
         script += ")\n"
+        script += f":: The benchmark also installs tools\\av1an\\libvship.dll, the build av1an.exe scores with.\n"
         script += f":: The dispatcher reads tool=/variant= from tools\\{SSIMU2_CONFIG_NAME} to pick the\n"
         script += ":: libvship build. Delete that file to benchmark the backends again. The worker\n"
-        script += ":: counts in it are not used here - Condor's worker count is WORKERS above.\n\n"
+        script += ":: counts in it are not used here - Av1an's worker count is WORKERS above.\n\n"
         step_num += 1
 
     # An empty GPU means "use the benchmark result". Passing --gpu with no value
@@ -633,7 +734,7 @@ def build_batch_file(tools_dir, root_dir):
         step_num += 1
 
     script += f":: --- STEP {step_num}: DISPATCH ---\n"
-    script += "echo Starting Condor Dispatcher...\n"
+    script += "echo Starting Av1an Dispatcher...\n"
     script += "echo Encoding inputs from: video-input\necho Outputs will go to:   video-output\necho.\n"
     script += (
         "\"VapourSynth\\python.exe\" \"tools\\condor-dispatch.py\" %VERBOSE% --fork %fork%"
@@ -642,7 +743,8 @@ def build_batch_file(tools_dir, root_dir):
         " --max-quantizer %MAX_QUANTIZER% --target-profile %TARGET_PROFILE% %GPU_ARG%"
         " --decoder %DECODER% --concat %CONCAT% --workers %WORKERS%"
         " --photon-noise %PHOTON_NOISE%"
-        " --final-speed %FINAL_SPEED% --final-params \"%condor_params%\"\n\n"
+        " --final-speed %FINAL_SPEED% --tq-speed %TQ_SPEED%"
+        " --final-params \"%condor_params%\"\n\n"
     )
     step_num += 1
 
@@ -668,16 +770,16 @@ def build_batch_file(tools_dir, root_dir):
 def main():
     tools_dir = os.path.dirname(os.path.abspath(__file__))
     root_dir = os.path.dirname(tools_dir)
-    condor_present = os.path.exists(os.path.join(tools_dir, AV1AN_DIR_NAME, CONDOR_EXE_NAME))
+    av1an_present = os.path.exists(os.path.join(tools_dir, AV1AN_DIR_NAME, AV1AN_EXE_NAME))
 
     while True:
         clear_screen()
         print_header()
-        print("  1: Build Condor bat file")
+        print("  1: Build Quality Target bat file")
         print("")
         print("  2: Exit")
         print("")
-        print_support_notes(condor_present)
+        print_support_notes(av1an_present)
         choice = input("Select [1/2] (Press Enter for 1): ").strip()
         if choice == "2":
             return

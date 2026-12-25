@@ -3,6 +3,7 @@ import os
 import re
 import shutil
 import sys
+import textwrap
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import source_filter
@@ -81,140 +82,16 @@ def enable_ansi_colors():
     except Exception:
         pass
 
+def print_wrapped(text, indent):
+    """Print text and a blank line, wrapped between words to the window's width."""
+    # One column short: a line that fills the last column can add an empty line.
+    width = max(shutil.get_terminal_size().columns - 1, 40)
+    print(textwrap.fill(text, width, initial_indent=indent, subsequent_indent=indent,
+                        break_long_words=False, break_on_hyphens=False) + "\n")
+
+
 def clear_screen():
     os.system('cls' if os.name == 'nt' else 'clear')
-
-def setup_condor():
-    """Copy tools\\condor-builder.bat into the main folder so it can be run from there.
-
-    Returns True if the tool was set up (caller should stop), False to go back
-    to the main menu.
-    """
-    tools_dir = os.path.dirname(os.path.abspath(__file__))
-    root_dir = os.path.dirname(tools_dir)
-    source = os.path.join(tools_dir, "condor-builder.bat")
-    dest = os.path.join(root_dir, "condor-builder.bat")
-
-    if not os.path.exists(source):
-        print(f"\n{RED}Could not find tools\\condor-builder.bat.")
-        print(f"Your install may be incomplete - try re-downloading the package.{RESET}")
-        os.system('pause')
-        return True
-
-    if os.path.exists(dest):
-        print("\ncondor-builder.bat already exists in the main folder.")
-        print("Overwriting will discard any edits you made to it.\n")
-        overwrite = input("Replace it with a fresh copy? [1 Yes / 2 No] (Press Enter for No): ").strip()
-        if overwrite != "1":
-            print("\nLeft the existing condor-builder.bat alone. Nothing was changed.")
-            os.system('pause')
-            return True
-
-    shutil.copy2(source, dest)
-
-    print("\n-------------------------------------------------------------------------------")
-    print("Condor is ready.")
-    print("File: condor-builder.bat (main folder)")
-    print("-------------------------------------------------------------------------------")
-    print("Run it from the main folder to build a Condor batch script, which lets you")
-    print("set a target quality using CVVDP, SSIM2, butteraugli instead of a")
-    print("fixed CRF.")
-    print("-------------------------------------------------------------------------------")
-    os.system('pause')
-    return True
-
-def lqtc_acknowledgement():
-    """Show the LQTC "I understand" page.
-
-    Returns True if the user chose to continue, False to go back.
-    """
-    items = [
-        ["I will use the Windows command line to see if LQTC",
-         "displays an error for a hardware incompatibility."],
-        ["I know how to extract and apply my own AV1 grain synth",
-         "tables, and I will edit the grain .bat files in",
-         "video-output manually."],
-        ["I accept that LQTC might not be compatible with my PC."],
-        ["I accept and understand that this package has two target",
-         "based encoders, and if one doesn't work, I can use the",
-         "other."],
-        ["I know what x86-64-v3 / znver2 / avx512 means."],
-    ]
-
-    while True:
-        clear_screen()
-        print("================================================")
-        print("      Large Quality Target Collider (LQTC)      ")
-        print("================================================\n")
-        print("Before setting up LQTC, please read and accept the following:\n")
-        for item in items:
-            print(f"  I understand: {item[0]}")
-            for extra in item[1:]:
-                print(f"                {extra}")
-            print("")
-        print("------------------------------------------------")
-        print("  1. Continue -- I understand all of the above")
-        print("  2. Go back\n")
-        choice = input("Select [1/2] (Press Enter to go back): ").strip()
-
-        if choice == "1":
-            return True
-        if choice == "2" or choice == "":
-            return False
-
-def setup_lqtc():
-    """Copy tools\\lqtc-builder.bat into the main folder so it can be run from there.
-
-    Also copies the contents of tools\\grav1synth into video-output, since LQTC
-    needs it there.
-
-    Returns True if the tool was set up (caller should stop), False to go back
-    to the main menu.
-    """
-    tools_dir = os.path.dirname(os.path.abspath(__file__))
-    root_dir = os.path.dirname(tools_dir)
-    source = os.path.join(tools_dir, "lqtc-builder.bat")
-    dest = os.path.join(root_dir, "lqtc-builder.bat")
-
-    if not os.path.exists(source):
-        print(f"\n{RED}Could not find tools\\lqtc-builder.bat.")
-        print(f"Your install may be incomplete - try re-downloading the package.{RESET}")
-        os.system('pause')
-        return True
-
-    if os.path.exists(dest):
-        print("\nlqtc-builder.bat already exists in the main folder.")
-        print("Overwriting will discard any edits you made to it.\n")
-        overwrite = input("Replace it with a fresh copy? [1 Yes / 2 No] (Press Enter for No): ").strip()
-        if overwrite != "1":
-            print("\nLeft the existing lqtc-builder.bat alone. Nothing was changed.")
-            os.system('pause')
-            return True
-
-    shutil.copy2(source, dest)
-
-    grav1synth_src = os.path.join(tools_dir, "grav1synth")
-    grav1synth_dest = os.path.join(root_dir, "video-output")
-    grav1synth_copied = False
-    if os.path.isdir(grav1synth_src):
-        os.makedirs(grav1synth_dest, exist_ok=True)
-        shutil.copytree(grav1synth_src, grav1synth_dest, dirs_exist_ok=True)
-        grav1synth_copied = True
-    else:
-        print(f"\n{RED}Could not find tools\\grav1synth - skipping the grav1synth copy.")
-        print(f"Your install may be incomplete - try re-downloading the package.{RESET}")
-
-    print("\n-------------------------------------------------------------------------------")
-    print("Large Quality Target Collider is ready.")
-    print("File: lqtc-builder.bat (main folder)")
-    if grav1synth_copied:
-        print("grav1synth files copied into video-output.")
-    print("-------------------------------------------------------------------------------")
-    print("Run it from the main folder to build an LQTC batch script, which lets you")
-    print("set a target quality using CVVDP or SSIM2 instead of a fixed CRF.")
-    print("-------------------------------------------------------------------------------")
-    os.system('pause')
-    return True
 
 def setup_afterzone():
     """Copy tools\\AfterZone.bat into the main folder so it can be run from there.
@@ -304,8 +181,7 @@ def setup_source_filter():
         print("     noticeably longer, especially on long files.\n")
         print("  3: Remove the override (go back to the built-in default)\n")
         print("  4: Go back without changing anything\n")
-        print("This applies to Auto-Boost, Av1an single pass and Condor. LQTC does")
-        print("its own decoding without VapourSynth, so it ignores this setting.")
+        print("This applies to Auto-Boost, Av1an single pass and Quality Target.")
         print("Existing .vpy scripts in a leftover temp folder are rebuilt on the")
         print("next run, so a change takes effect straight away.\n")
         choice = input("Select [1/2/3/4]: ").strip()
@@ -338,6 +214,52 @@ def setup_source_filter():
             return False
         if choice == "4" or choice == "":
             return False
+
+
+def build_quality_target(forced_workers=None):
+    """The Quality Target option: condor-builder.py's questions and .bat.
+
+    True when a .bat was written, False to go back to the first question. The
+    questions live in condor-builder.py only, so there is one copy of them.
+    """
+    tools_dir = os.path.dirname(os.path.abspath(__file__))
+    av1an_exe = os.path.join(tools_dir, "av1an", "av1an.exe")
+    module_path = os.path.join(tools_dir, "condor-builder.py")
+    for path in (module_path, av1an_exe):
+        if not os.path.exists(path):
+            print(f"\n{RED}Could not find {os.path.relpath(path, os.path.dirname(tools_dir))}.")
+            print(f"Your install may be incomplete - try re-downloading the package.{RESET}")
+            os.system('pause')
+            return False
+
+    spec = importlib.util.spec_from_file_location("condor_builder", module_path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    module.build_batch_file(tools_dir, os.path.dirname(tools_dir), forced_workers)
+    return True
+
+
+def build_auto_boost_essential():
+    """The Auto-Boost-Essential option: Trix's script, kept in tools\\Essential.
+
+    True when a .bat was written, False to go back to the first question. The
+    rescale page's worker count does not apply: this mode has no av1an workers.
+    """
+    tools_dir = os.path.dirname(os.path.abspath(__file__))
+    folder = os.path.join(tools_dir, "Essential")
+    for name in ("essential-builder.py", "essential-dispatch.py", "Auto-Boost-Essential.py"):
+        if not os.path.exists(os.path.join(folder, name)):
+            print(f"\n{RED}Could not find tools\\Essential\\{name}.")
+            print(f"Your install may be incomplete - try re-downloading the package.{RESET}")
+            os.system('pause')
+            return False
+
+    spec = importlib.util.spec_from_file_location(
+        "essential_builder", os.path.join(folder, "essential-builder.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    module.build_batch_file(sys.modules[__name__], os.path.dirname(tools_dir))
+    return True
 
 
 def load_av1an_dispatch():
@@ -379,9 +301,6 @@ def template_status_label():
     """What the template menu entry shows for the current state."""
     path = vpy_template.template_path()
     if os.path.isfile(path):
-        if vpy_template.lossless_mode_active():
-            return ("video-input\\template.vpy is present and in use, with lossless\n"
-                    "            intermediary mode ON")
         return "video-input\\template.vpy is present and in use"
     return "not written (scripts are generated from settings.txt)"
 
@@ -433,7 +352,7 @@ def confirm_template_overwrite():
     return False
 
 
-def perform_template_write(rescale=None, num_streams=None, lossless=False):
+def perform_template_write(rescale=None):
     """Write video-input\\template.vpy from settings.txt. True when it went out.
 
     The file is the filter chain the dispatchers would have generated, laid out
@@ -443,9 +362,7 @@ def perform_template_write(rescale=None, num_streams=None, lossless=False):
 
     rescale is None for the standard template, which has no rescale in it at
     all, or the name of a vpy_template.LIVE_RESCALE_BACKENDS entry, which goes
-    in switched on. num_streams and lossless are the follow-up answers from
-    rescale_setup_page(); lossless also writes the marker the dispatchers read
-    and turns on the automatic intermediary the dispatchers build.
+    in switched on.
     """
     dispatch, reason = load_av1an_dispatch()
     if dispatch is None:
@@ -497,8 +414,6 @@ def perform_template_write(rescale=None, num_streams=None, lossless=False):
             crop_values,
             source_filter.resolve(),
             rescale=rescale,
-            num_streams=num_streams,
-            lossless=lossless,
         )
         written = vpy_template.write_template(text)
     except (OSError, ValueError, KeyError) as e:
@@ -508,33 +423,15 @@ def perform_template_write(rescale=None, num_streams=None, lossless=False):
 
     preview_copied, preview_message = copy_template_preview_bat()
 
-    # The marker is the whole of the mode: tools\\lossless_mode.py reads it from
-    # inside whichever dispatcher is running and builds the intermediary itself,
-    # so there is nothing for the user to launch. Writing it here, next to the
-    # template it belongs to, keeps the two from disagreeing - and writing a
-    # template without the mode has to clear it, or the dispatchers would go on
-    # building intermediaries for a template that no longer asks for one.
-    lossless_message = ""
-    marker_path = ""
-    if lossless:
-        try:
-            marker_path = vpy_template.write_lossless_marker(rescale, num_streams)
-        except OSError as e:
-            lossless_message = (f"Could not write video-input\\"
-                                f"{vpy_template.LOSSLESS_MARKER_FILENAME}: {e}. Lossless "
-                                f"intermediary mode is NOT on.")
-        else:
-            vpy_template.ensure_lossless_passthrough()
-    else:
-        vpy_template.delete_lossless_marker()
+    # Older versions of this menu could switch on a lossless intermediary mode
+    # with a marker file. A template written now never uses it, so clear it.
+    vpy_template.delete_lossless_marker()
 
     print("\n-------------------------------------------------------------------------------")
     print("Template written.")
     print(f"File: video-input\\{os.path.basename(written)}")
     if preview_copied:
         print(f"File: {preview_message}")
-    if marker_path:
-        print(f"File: video-input\\{vpy_template.LOSSLESS_MARKER_FILENAME}")
     print("-------------------------------------------------------------------------------")
     print("Every .bat you have already generated picks this up - the dispatchers")
     print("look for the file at the start of each input. While it is there,")
@@ -567,33 +464,6 @@ def perform_template_write(rescale=None, num_streams=None, lossless=False):
     else:
         print("Rescale: this template was written without one. Come back to this page")
         print("and pick option 2 or 3 if you want a rescale in it.")
-    if num_streams:
-        print("")
-        print(f"Streams: the block sets num_streams = {num_streams}. That is how many frames the")
-        print("GPU works on at once. Lower it to 1 if the rescale crashes or the card")
-        print("runs out of memory.")
-    if lossless:
-        print("")
-        if marker_path:
-            print("Lossless intermediary: ON. The rescale runs once per video instead of")
-            print("once per pass, and your encoding .bat does it for you - there is nothing")
-            print("extra to run.")
-            print("")
-            print("  1. Put your videos in video-input and start your encoding .bat as usual.")
-            print("  2. Before it encodes a video, the dispatcher filters it through this")
-            print(f"     template into temp\\lossless\\<name>{vpy_template.LOSSLESS_SUFFIX}.mkv - around 40 GB for")
-            print("     a 24 minute episode - and then encodes from that file.")
-            print("  3. Only one of those exists at a time. The previous video's is deleted")
-            print("     before the next is built, and the last one goes when the .bat clears")
-            print("     temp at the end of the run.")
-            print("")
-            print(f"Delete video-input\\{vpy_template.LOSSLESS_MARKER_FILENAME} to leave the mode.")
-            print("Everything then goes back to filtering through the template on every pass.")
-        else:
-            print(f"{RED}{lossless_message}{RESET}")
-    elif lossless_message:
-        print("")
-        print(f"{RED}{lossless_message}{RESET}")
     if preview_copied:
         print("")
         print(f"Run video-input\\{TEMPLATE_PREVIEW_BAT} to see what your template does to")
@@ -605,59 +475,6 @@ def perform_template_write(rescale=None, num_streams=None, lossless=False):
     print("-------------------------------------------------------------------------------")
     os.system('pause')
     return True
-
-
-def rescale_setup_page(rescale):
-    """The page a rescale choice on the template menu leads to.
-
-    Returns (lossless, num_streams, workers), or None to go back to the menu
-    without writing anything.
-
-    Only one of num_streams / workers is ever filled in. They are the two ways
-    of giving a rescale enough work to do, and which one applies falls out of
-    the lossless answer:
-
-      Lossless yes -> one av1an worker reading one file that was filtered once,
-                      so the rescale's own num_streams is the throughput knob.
-      Lossless no  -> every av1an worker filters its own chunk and runs its own
-                      copy of the rescale, so the worker count is the knob and
-                      num_streams stays at the default of 1.
-    """
-    label = vpy_template.LIVE_RESCALE_BACKENDS[rescale][0]
-
-    while True:
-        clear_screen()
-        print("================================================")
-        print("          Lossless Intermediary File            ")
-        print("================================================\n")
-        print(f"Rescale: {label}\n")
-        print("Rescale filtering can be very slow when the video is filtered three")
-        print("times: a fast pass, then visual metrics, then final encode. Or in")
-        print("target quality encoding, an undetermined amount of times until the")
-        print("target quality is found.\n")
-        print("The way around it is to filter the video ONCE into a lossless file and")
-        print("encode from that instead.\n")
-        print(f"{RED}These files are big: roughly 40 GB for a 24 minute 1080p anime episode,")
-        print("and more for a film. Only one lossless file is kept at a time, after a")
-        print("successful encode, the lossless file is removed before the next one is")
-        print(f"made.{RESET}\n")
-        print("  1: Yes -- filter once into a lossless .mkv, then encode from that\n")
-        print("  2: No  -- filter on every pass\n")
-        print("  3: Go back without writing the template\n")
-        choice = input("Select [1/2/3]: ").strip()
-
-        if choice == "1":
-            num_streams = ask_num_streams(rescale)
-            if num_streams is None:
-                continue
-            return True, num_streams, None
-        if choice == "2":
-            workers = ask_rescale_workers(rescale)
-            if workers is None:
-                continue
-            return False, None, workers
-        if choice == "3":
-            return None
 
 
 def ask_number(prompt, warn_above=None, warn_text=()):
@@ -688,58 +505,6 @@ def ask_number(prompt, warn_above=None, warn_text=()):
     return number
 
 
-def ask_num_streams(rescale):
-    """num_streams for the rescale block. None to go back a page."""
-    label = vpy_template.LIVE_RESCALE_BACKENDS[rescale][0]
-
-    while True:
-        clear_screen()
-        print("================================================")
-        print("               Inference Streams                ")
-        print("================================================\n")
-        print(f"Rescale: {label}\n")
-        print("num_streams is how many frames the GPU is asked to work on at once.")
-        print("With a lossless intermediary the encode runs one worker over one file")
-        print("that was already filtered, so this is the setting that keeps the GPU")
-        print("busy while the intermediary is being made.\n")
-        print(f"{RED}Numbers above 3 are not always faster. Past the point where the GPU is")
-        print("already busy, more streams buy nothing and only cost video memory.")
-        if rescale == "NVIDIA":
-            print("In testing, numbers above 3 sometimes crash depending on which Nvidia")
-            print(f"GPU is in the machine.{RESET}\n")
-        else:
-            print("In testing, numbers above 3 sometimes crash depending on which GPU is")
-            print("in the machine. DirectML has not been tested as widely as TensorRT-RTX")
-            print(f"here, so treat 3 as the ceiling on it too.{RESET}\n")
-        print("Each stream keeps its own copy of the model and its own workspace on")
-        print("the GPU, so what fits is decided by video memory more than anything")
-        print("else. On an 8 GB card even 2 can be too many. If the encode dies with")
-        print("no error at all, this is the first thing to lower.\n")
-        print("  1: Use it if anything higher crashes.\n")
-        print("  2: 2 frames\n")
-        print("  3: the recommended starting point.\n")
-        print("  4: Enter a different number\n")
-        print("  5: Go back\n")
-        choice = input("Select [1/2/3/4/5] (Press Enter for 3): ").strip()
-
-        if choice == "":
-            return 3
-        if choice in ("1", "2", "3"):
-            return int(choice)
-        if choice == "4":
-            card = "Nvidia GPUs" if rescale == "NVIDIA" else "GPUs"
-            number = ask_number(
-                "How many streams? ",
-                warn_above=3,
-                warn_text=("That is above the 3 that has been tested. It may be no faster,",
-                           f"and on some {card} it crashes the encode outright."))
-            if number is None:
-                continue
-            return number
-        if choice == "5":
-            return None
-
-
 def ask_rescale_workers(rescale):
     """Worker count for a rescale that filters on every pass. None to go back."""
     label = vpy_template.LIVE_RESCALE_BACKENDS[rescale][0]
@@ -750,8 +515,8 @@ def ask_rescale_workers(rescale):
         print("                 Worker Count                   ")
         print("================================================\n")
         print(f"Rescale: {label}\n")
-        print("Without a lossless intermediary, every av1an worker filters its own")
-        print("chunk - so every worker runs its own copy of the rescale on the GPU.")
+        print("Every av1an worker filters its own chunk of the video, so every")
+        print("worker runs its own copy of the rescale on the GPU.")
         print("The worker count is what decides how many of those there are.\n")
         engine = "an RTX TensorRT engine" if rescale == "NVIDIA" else "a GPU rescale"
         print(f"{RED}With {engine}, numbers above 3 could crash depending on your")
@@ -800,9 +565,6 @@ def worker_handoff_page(workers):
         print("     writes at the end skips the worker benchmark's answer and uses")
         print(f"     {workers} instead.\n")
         print("  2: Exit bat-builder now\n")
-        print(f"{BLUE}Using condor-builder instead? It asks for the worker count as one of its")
-        print(f"own questions - answer {workers} there by hand. This page cannot set it for")
-        print(f"you.{RESET}\n")
         choice = input("Select [1/2] (Press Enter for 1): ").strip()
 
         if choice in ("1", ""):
@@ -816,8 +578,8 @@ def write_vpy_template():
 
     Option 1 writes the filter chain settings.txt describes and nothing else.
     Options 2 and 3 write that same chain with one rescale block in it, switched
-    on, and go through rescale_setup_page() first - a rescale is slow enough
-    that how the encode feeds it is a decision of its own.
+    on, and ask for a worker count first: every worker runs its own copy of the
+    rescale on the GPU, so the CPU benchmark's answer does not apply.
 
     Returns False so the caller stays in the advanced tools menu, or
     ("workflow", workers) to fall through to the regular builder questions with
@@ -843,10 +605,9 @@ def write_vpy_template():
         print("  4: Delete template.vpy (go back to settings.txt auto scripts)\n")
         print("  5: Go back without changing anything\n")
         print("  6: Exit\n")
-        print("Options 2 and 3 ask a few more questions - a rescale runs on the GPU and")
-        print("is slow enough that how the encode feeds it is worth deciding up front.\n")
-        print("Notepad++ is suggested for editing the file afterwards.")
-        print("LQTC decodes without VapourSynth, so it ignores the template.\n")
+        print("Options 2 and 3 also ask for a worker count, because a rescale runs on")
+        print("the GPU.\n")
+        print("Notepad++ is suggested for editing the file afterwards.\n")
         choice = input("Select [1/2/3/4/5/6]: ").strip()
 
         if choice in ("1", "2", "3"):
@@ -854,15 +615,13 @@ def write_vpy_template():
                 continue
 
             rescale = rescale_by_choice[choice]
-            lossless, num_streams, workers = False, None, None
+            workers = None
             if rescale:
-                answers = rescale_setup_page(rescale)
-                if answers is None:
+                workers = ask_rescale_workers(rescale)
+                if workers is None:
                     continue
-                lossless, num_streams, workers = answers
 
-            if not perform_template_write(rescale, num_streams=num_streams,
-                                          lossless=lossless):
+            if not perform_template_write(rescale):
                 return False
             if workers:
                 return worker_handoff_page(workers)
@@ -870,12 +629,9 @@ def write_vpy_template():
         if choice == "4":
             removed_template = vpy_template.delete_template()
             # The launchers go with it: on their own they would only ever report
-            # a missing template. The lossless marker goes too - without a
-            # template there is nothing for a -lossless file to skip, and a
-            # marker left behind would keep the encoders skipping a template
-            # that is not there.
+            # a missing template.
             removed_preview = delete_template_preview_bat()
-            removed_marker = vpy_template.delete_lossless_marker()
+            vpy_template.delete_lossless_marker()
             if removed_template:
                 print("\nRemoved video-input\\template.vpy.")
                 print("The encoders are back to generating their script from settings.txt.")
@@ -884,9 +640,6 @@ def write_vpy_template():
                 print("The encoders already generate their script from settings.txt.")
             if removed_preview:
                 print(f"Removed video-input\\{TEMPLATE_PREVIEW_BAT} as well.")
-            if removed_marker:
-                print("Lossless intermediary mode is off again - the marker went with")
-                print("the template, so the dispatchers stop building intermediaries.")
             os.system('pause')
             return False
         if choice == "5" or choice == "":
@@ -902,46 +655,33 @@ def advanced_tools_menu():
         print("================================================")
         print("               Advanced Tools                   ")
         print("================================================\n")
-        print("  1. Setup Condor in the main folder\n")
-        print("  2. Setup Large Quality Target Collider in the main folder\n")
-        print("  3. Setup AfterZone in the main folder\n")
-        print(f"  4. VapourSynth source filter -- currently {current_source_filter_label()}\n")
-        print("  5. Write template.vpy based off settings.txt to video-input folder\n")
-        print("  6. Go back\n")
-        print("  7. Exit\n")
-        print("  Condor allows you to set a target quality using CVVDP, SSIM2")
-        print("  or Butteraugli.\n")
-        print("  LQTC allows you to set a target quality using CVVDP or SSIM2")
-        print("  There is a potential that this Windows build will not work")
-        print("  on every system\n")
+        print("  1. Setup AfterZone in the main folder\n")
+        print(f"  2. VapourSynth source filter -- currently {current_source_filter_label()}\n")
+        print("  3. Write template.vpy based off settings.txt to video-input folder\n")
+        print("  4. Go back\n")
+        print("  5. Exit\n")
         print("  AfterZone allows you to reencode frame ranges with different")
         print("  settings after encoding is already completed.\n")
         print("  Source filter picks the plugin that opens your video inside the")
         print("  VapourSynth filtering script: ffms2 (fast) or BestSource (frame")
         print("  exact, better on awkward HDR sources).\n")
-        choice = input("Select [1/2/3/4/5/6/7]: ").strip()
+        choice = input("Select [1/2/3/4/5]: ").strip()
 
         if choice == "1":
-            return setup_condor()
-        if choice == "2":
-            if lqtc_acknowledgement():
-                return setup_lqtc()
-            continue
-        if choice == "3":
             return setup_afterzone()
-        if choice == "4":
+        if choice == "2":
             setup_source_filter()
             continue
-        if choice == "5":
+        if choice == "3":
             result = write_vpy_template()
             # A tuple is the rescale page asking for the regular questions with
             # a worker count already decided; everything else stays on this menu.
             if isinstance(result, tuple):
                 return result
             continue
-        if choice == "6":
+        if choice == "4":
             return False
-        if choice == "7":
+        if choice == "5":
             sys.exit(0)
 
 # --- The generated .bat, from one settings dict -----------------------------
@@ -950,12 +690,18 @@ def advanced_tools_menu():
 # build_script(). The keys are the raw answers, not the flags built from them:
 #
 #   mode              "autoboost" | "av1an"
-#   fork              "5fish" | "essential" | "hdr" | "custom"
+#   fork              "5fish" | "essential" | "hdr" | "tritium" | "custom"
 #   arch              "znver2" | "x86-64-v3" | "avx512"
 #   crf               CRF as typed, e.g. "30"
 #   speed             final preset as typed, e.g. "4"
 #   fidelity          "0".."4"      essential fork only, ignored otherwise
-#   grain             "clean"|"film"  hdr fork only, ignored otherwise
+#   grain             "clean" | "auto" | "film"   hdr, essential and tritium
+#                     forks only, ignored otherwise. On essential and tritium
+#                     "clean" is photon noise 200, "auto" is --film-grain -1
+#                     and "film" is --film-grain 6 (no photon noise flag).
+#                     hdr knows only "clean" and "film".
+#   mc_denoise        bool          5fish and tritium only, ignored otherwise.
+#                     Adds MC_DENOISE_FLAGS to the final-pass params.
 #   tonemap           "True" | "False"
 #   autocrop          bool
 #   optimize_workers  bool
@@ -965,10 +711,43 @@ def advanced_tools_menu():
 #   denoise           optional; derived from the fork when absent
 
 
+# Forks that ask the photon noise / film grain question.
+GRAIN_CHOICE_FORKS = ("essential", "tritium")
+
+# Forks that ask the motion-compensated denoise question, and the flags it adds.
+MC_DENOISE_FORKS = ("5fish", "tritium")
+MC_DENOISE_FLAGS = " --mc-denoise 1 --mc-denoise-tr 2 --mc-denoise-thsad 200"
+
+
+def mc_denoise_flags_for(cfg):
+    """Final-pass mc-denoise flags, or "" when off or the fork lacks it."""
+    if cfg.get("mc_denoise") and cfg["fork"] in MC_DENOISE_FORKS:
+        return MC_DENOISE_FLAGS
+    return ""
+
+
+def grain_flags_for(cfg):
+    """Final-pass grain flags for the essential and tritium forks.
+
+    Photon noise and the encoder's own film grain are either/or. The forks drop
+    photon noise on their own when --film-grain is set, so no --photon-noise 0.
+    """
+    grain = cfg.get("grain")
+    if grain == "auto":
+        return " --film-grain -1"
+    if grain == "film":
+        return " --film-grain 6"
+    return " --photon-noise 200"
+
+
 def output_filename_for(cfg):
     """The .bat name a settings dict produces."""
     fork = cfg["fork"]
     dist_suffix = f"-d{cfg.get('fidelity', '0')}" if fork == "essential" else ""
+    if fork in GRAIN_CHOICE_FORKS:
+        dist_suffix += {"film": "-fg", "auto": "-afg"}.get(cfg.get("grain"), "")
+    if mc_denoise_flags_for(cfg):
+        dist_suffix += "-mcd"
     autocrop_suffix = "-autocrop" if cfg.get("autocrop") else ""
     tonemap_suffix = "-tonemap" if cfg.get("tonemap") == "True" else ""
     # A pinned worker count is in the name because it is the one setting two
@@ -996,8 +775,11 @@ def build_script(cfg):
     # 5fish is the one fork the package turns denoising on for; the front ends
     # do not ask, they report what the fork implies.
     denoise_value = cfg.get("denoise") or ("True" if fork == "5fish" else "False")
+    if mc_denoise_flags_for(cfg):
+        # The encoder's internal mc-denoise replaces the VapourSynth denoise.
+        denoise_value = "False"
 
-    # Fidelity only exists on the essential fork, grain only on hdr. Anything
+    # Fidelity only exists on the essential fork, grain only on hdr/essential. Anything
     # left over in cfg from a fork the user switched away from is ignored here
     # rather than leaking into another fork's parameters.
     dist_preset = ""
@@ -1017,27 +799,28 @@ def build_script(cfg):
     fast_params = ""
     final_params = ""
     has_rename = True
-    film_grain_note = ""
 
     if fork == "5fish":
         fast_params = "--scd 0 --lineart-psy-bias 3 --texture-psy-bias 3 --hbd-mds 0"
-        final_params = "--scd 0 --lineart-psy-bias 3 --texture-psy-bias 3 --hbd-mds 1 --lp 3 --photon-noise 200"
+        final_params = f"--scd 0 --lineart-psy-bias 3 --texture-psy-bias 3 --hbd-mds 1 --lp 3 --photon-noise 200{mc_denoise_flags_for(cfg)}"
         has_rename = False
     elif fork == "essential":
-        fast_params = f"--scd 0 --enable-dlf 3{dist_preset}"
-        final_params = f"--scd 0 --enable-dlf 3{dist_preset} --lp 3 --photon-noise 200"
-        film_grain_note = ":: If you'd like to use --film-grain, then --photon-noise must be set to 0, do not remove the setting.\n"
+        fast_params = f"--scd 0{dist_preset}"
+        final_params = f"--scd 0{dist_preset} --lp 3{grain_flags_for(cfg)}"
     elif fork == "hdr":
         # Keep base clean for HDR, apply tuning/noise based on user input
         fast_params = "--tune 0" if "tune 0" in hdr_noise else "--tune 5"
         final_params = f"{hdr_noise.strip()} --lp 3"
+    elif fork == "tritium":
+        fast_params = ""
+        final_params = f"--lp 3{grain_flags_for(cfg)}{mc_denoise_flags_for(cfg)}"
     elif fork == "custom":
         fast_params = ""
         final_params = "--lp 3 --photon-noise 200"
     output_filename = output_filename_for(cfg)
-
+    
     script = "@echo off\n"
-
+    
     if mode == "autoboost":
         script += ":: Notepad++ is suggested for editing this file. Never add noise/grain to fast params, this will break metrics.\n"
         script += f'set "FAST_PARAMS={fast_params}"\n'
@@ -1050,75 +833,89 @@ def build_script(cfg):
     script += f'set "FINAL_SPEED={speed}"\n'
     script += f'set "CRF={crf}"\n'
     script += f'set "fork={fork}"\n'
-    script += ":: example forks: 5fish, essential, hdr, custom\n"
+    script += ":: example forks: 5fish, essential, hdr, tritium, custom\n"
     script += f'set "DENOISE={denoise_value}"\n'
     script += ":: DENOISE updates denoise=True/False in settings.txt before dispatch. 5fish defaults to True; all other forks default to False.\n"
     script += f'set "ARCH={arch_value}"\n'
     script += ":: ARCH picks the CPU build of the encoder: x86-64-v3 (any modern CPU),\n"
     script += ":: znver2 (AMD Ryzen 3000+), avx512 (only CPUs with AVX-512).\n"
-    script += ":: A fork without that build falls back to x86-64-v3. The hdr fork is x86-64-v3 only.\n"
+    script += ":: A fork without that build falls back to x86-64-v3. essential, hdr and tritium have x86-64-v3, znver2 and avx512 builds.\n"
     script += f'set "tonemap={tonemap_value}"\n'
-    script += ":: tonemap=True converts HDR sources to SDR (BT.709) via libplacebo inside the VapourSynth script (uses GPU).\n"
-    script += ":: tonemap=False: the hdr fork auto-detects HDR sources and applies matching SVT-AV1-HDR color settings; other forks encode as-is.\n"
+    script += ":: tonemap=True converts HDR sources to SDR (BT.709) inside the VapourSynth script, with vs-placebo (GPU)\n"
+    script += ":: or vszip (CPU), whichever the one-time tonemap benchmark found faster on this PC.\n"
+    script += ":: tonemap=False: the hdr and tritium forks auto-detect HDR sources and apply matching HDR color settings; other forks encode as-is.\n"
     script += f'set "VERBOSE={verbose_value}"\n'
     script += ":: VERBOSE=--verbose shows the full output of every tool during the workflow (verbose mode).\n"
     script += ":: VERBOSE=--no-verbose keeps the simple interface with progress bars (default mode).\n\n"
 
     if optimize_workers:
         script += 'set "optimize-workers=true"\n'
-        script += 'set "custom-av1an-workers="' + " " * 8 + "\n"
-        script += 'set "custom-ssim2-workers="' + " " * 8 + "\n"
-        script += 'set "custom-ssim2-tool="' + " " * 16 + "\n"
-        script += ":: The one-time optimized benchmark fills in the custom worker/stream values and SSIMU2 tool above.\n"
+        # Values are written into the .bat while it runs, which must not shift
+        # cmd.exe's byte offsets. av1an-dispatch.py takes the room from a blank
+        # line; the SSIMU2 benchmark takes it from the "Spare room" line below.
+        script += 'set "custom-av1an-workers="\n'
+        script += 'set "custom-ssim2-workers="\n'
+        script += 'set "custom-ssim2-tool="\n'
+        script += ":: Worker count: av1an benchmarks it itself before each encode, on the real scenes and\n"
+        script += ":: encoder settings (as Quality Target does). Put a number in custom-av1an-workers to use that\n"
+        script += ":: instead of benchmarking.\n"
+        if mode == "autoboost":
+            script += ":: The one-time SSIMU2 benchmark fills in the custom SSIMU2 worker/stream value and tool above.\n"
         script += ":: custom-ssim2-tool values: vs-hip nvidia, vs-hip amd, vs-hip vulkan, ffvship nvidia,\n"
         script += "::                            ffvship amd, ffvship vulkan, vs-zip.\n"
-        script += ":: The trailing spaces after the closing quotes are RESERVED so the benchmark can edit this\n"
-        script += ":: running .bat in-place without shifting cmd.exe's byte offsets - do not delete them.\n"
+        if mode == "autoboost":
+            # Matched by SPARE_ROOM_RE in ssimu2-workercount.py.
+            script += ":: The SSIMU2 benchmark edits this .bat while it runs and shortens the next line to make room.\n"
+            script += ":: Spare room, do not delete: " + "-" * 32 + "\n"
         script += ":: To re-run a benchmark, clear the custom value between = and the closing quote.\n"
         script += ":: To disable optimized workers, set optimize-workers=false.\n\n"
-
+    
     script += "del tools\\bat*.txt\n"
     script += "move *.mkv video-input\nmove *.mp4 video-input\nmove *.m2ts video-input\n"
     script += "cls\nsetlocal enableextensions disabledelayedexpansion\n\n"
     script += ":: Set the current working directory\ncd /d \"%~dp0\"\n\n"
-
+    
     script += ":: --- STEP 0A: CREATE BATCH MARKER ---\necho.\ntype NUL > \"tools\\bat-used-%~nx0.txt\"\n\n"
-    script += ":: --- STEP 0B: SET TEMP PATH ---\nset \"PATH=%~dp0VapourSynth;%~dp0tools\\av1an;%~dp0tools\\MKVToolNix;%PATH%\"\n\n"
+    script += ":: --- STEP 0B: SET TEMP PATH ---\nset \"PATH=%~dp0VapourSynth;%~dp0tools\\av1an;%~dp0tools\\ssimu2_bench_temp;%~dp0tools\\MKVToolNix;%PATH%\"\n\n"
 
     # Optimized One-Time Benchmark (encode workers)
     if optimize_workers:
-        script += ":: --- STEP 1-OPT: ONE-TIME OPTIMIZED WORKER BENCHMARK (ENCODE) ---\n"
-        script += "\"VapourSynth\\python.exe\" \"tools\\workercount.py\" --optimize-bat \"%~f0\"\n"
+        # av1an benchmarks the worker count itself before each encode (the
+        # dispatchers pass --workers auto), the way Quality Target does with an empty
+        # WORKERS. No workercount.py run and no workercount-config.txt needed.
+        script += ":: --- STEP 1: WORKER COUNT (AV1AN BENCHMARK) ---\n"
+        script += "set \"WORKER_COUNT=auto\"\n"
         script += "if defined custom-av1an-workers set \"WORKER_COUNT=%custom-av1an-workers%\"\n\n"
 
-    # Worker Check Encoding
-    script += ":: --- STEP 1A: WORKER COUNT CHECK (ENCODE) ---\n" if mode == "autoboost" else ":: --- STEP 1: WORKER COUNT CHECK ---\n"
-    # Only the workers= line is read, so other keys in the file - such as the
-    # cputarget= this builder remembers - are ignored rather than overwriting
-    # the worker count.
-    read_workers = ("    for /f \"usebackq tokens=1,2 delims==\" %%a in (\"tools\\workercount-config.txt\") do (\n"
-                    "        if /I \"%%a\"==\"workers\" set \"WORKER_COUNT_CFG=%%b\"\n"
-                    "    )\n")
-    script += "set \"WORKER_COUNT_CFG=\"\n"
-    script += "if exist \"tools\\workercount-config.txt\" (\n"
-    if mode == "autoboost":
-        script += "    REM Read the worker count from the config file. Only workers= is read, so\n"
-        script += "    REM other keys, such as the cputarget= the builders remember, are ignored.\n"
-    script += read_workers
-    script += ")\n"
-    script += "if not defined WORKER_COUNT_CFG (\n"
-    script += "    echo.\n    echo -------------------------------------------------------------------------------\n"
-    script += "    echo First Run Detected: Calculating optimal encode worker count...\n"
-    script += "    echo -------------------------------------------------------------------------------\n"
-    script += "    \"VapourSynth\\python.exe\" \"tools\\workercount.py\"\n"
-    if mode == "autoboost":
-        script += "    \n    REM Reload config after generation\n"
-    script += read_workers
-    if mode == "autoboost":
-        script += "    \n    REM Pause so user can see the calculation results, then continue\n"
-    script += "    echo.\n    echo Encode worker count calculated.\n"
-    script += ")\n"
-    script += "if defined WORKER_COUNT_CFG set \"WORKER_COUNT=%WORKER_COUNT_CFG%\"\n\n"
+    # Worker Check Encoding (shared worker calculation)
+    if not optimize_workers:
+        script += ":: --- STEP 1A: WORKER COUNT CHECK (ENCODE) ---\n" if mode == "autoboost" else ":: --- STEP 1: WORKER COUNT CHECK ---\n"
+        # Only the workers= line is read, so other keys in the file - such as the
+        # cputarget= this builder remembers - are ignored rather than overwriting
+        # the worker count.
+        read_workers = ("    for /f \"usebackq tokens=1,2 delims==\" %%a in (\"tools\\workercount-config.txt\") do (\n"
+                        "        if /I \"%%a\"==\"workers\" set \"WORKER_COUNT_CFG=%%b\"\n"
+                        "    )\n")
+        script += "set \"WORKER_COUNT_CFG=\"\n"
+        script += "if exist \"tools\\workercount-config.txt\" (\n"
+        if mode == "autoboost":
+            script += "    REM Read the worker count from the config file. Only workers= is read, so\n"
+            script += "    REM other keys, such as the cputarget= the builders remember, are ignored.\n"
+        script += read_workers
+        script += ")\n"
+        script += "if not defined WORKER_COUNT_CFG (\n"
+        script += "    echo.\n    echo -------------------------------------------------------------------------------\n"
+        script += "    echo First Run Detected: Calculating optimal encode worker count...\n"
+        script += "    echo -------------------------------------------------------------------------------\n"
+        script += "    \"VapourSynth\\python.exe\" \"tools\\workercount.py\"\n"
+        if mode == "autoboost":
+            script += "    \n    REM Reload config after generation\n"
+        script += read_workers
+        if mode == "autoboost":
+            script += "    \n    REM Pause so user can see the calculation results, then continue\n"
+        script += "    echo.\n    echo Encode worker count calculated.\n"
+        script += ")\n"
+        script += "if defined WORKER_COUNT_CFG set \"WORKER_COUNT=%WORKER_COUNT_CFG%\"\n\n"
 
     # Optimized One-Time Benchmark (SSIMU2 vs-zip workers, Autoboost Only)
     if mode == "autoboost" and optimize_workers:
@@ -1182,30 +979,42 @@ def build_script(cfg):
         script += ":: benchmark's answer.\n"
         script += f'set "WORKER_COUNT={forced_workers}"\n\n'
 
+    # One-time tonemap benchmark. Placed after every worker count decision so it
+    # encodes with the same workers the real encode gets.
+    if tonemap_value == "True":
+        params_var = "%FINAL_PARAMS%" if mode == "autoboost" else "%av1an_settings%"
+        script += ":: --- STEP 1C: ONE-TIME TONEMAP BENCHMARK (vszip vs vs-placebo) ---\n"
+        script += ":: Encodes a short cut of an HDR video from video-input with both tonemappers, using this\n"
+        script += ":: .bat's encoder settings, worker count and settings.txt filters, and saves the faster one\n"
+        script += ":: to tools\\workercount-ssimu2.txt (tonemap-backend=). Runs ssimu2-workercount.py first when\n"
+        script += ":: that file does not exist yet. Delete the tonemap- lines in it to benchmark again.\n"
+        script += (f"if /I \"%tonemap%\"==\"True\" \"VapourSynth\\python.exe\" \"tools\\tonemap-benchmark.py\" "
+                   f"--mode {mode} --fork %fork% --arch %ARCH% --denoise %DENOISE% --crf %CRF% "
+                   f"--final-speed %FINAL_SPEED% --workers %WORKER_COUNT%{autocrop_flag} %VERBOSE% "
+                   f"--final-params \"{params_var}\"\n\n")
+
     step_num = 2
 
     # Renaming
     if has_rename:
         script += f":: --- STEP {step_num}: RENAMING ---\n"
-        script += "echo Starting Renaming Process...\n"
+        script += "if /I \"%VERBOSE%\"==\"--verbose\" echo Starting Renaming Process...\n"
         script += "\"VapourSynth\\python.exe\" \"tools\\rename.py\"\n\n"
         step_num += 1
 
     # Dispatch
     if mode == "autoboost":
         script += f":: --- STEP {step_num}: HANDOFF TO DISPATCH ---\n"
-        script += "echo Starting Auto-Boost-Av1an Dispatcher...\n"
+        script += "if /I \"%VERBOSE%\"==\"--verbose\" echo Starting Auto-Boost-Av1an Dispatcher...\n"
     else:
         script += f":: --- STEP {step_num}: DISPATCH ---\n"
-        script += "echo Starting Av1an Direct Dispatcher...\n"
-
-    script += "echo Encoding inputs from: video-input\necho Outputs will go to:   video-output\necho.\n"
-
-    if film_grain_note:
-        script += film_grain_note
-
+        script += "if /I \"%VERBOSE%\"==\"--verbose\" echo Starting Av1an Direct Dispatcher...\n"
+    
+    script += "if /I \"%VERBOSE%\"==\"--verbose\" echo Encoding inputs from: video-input\nif /I \"%VERBOSE%\"==\"--verbose\" echo Outputs will go to:   video-output\necho.\n"
+    
+        
     if mode == "autoboost":
-        script += f"\"VapourSynth\\python.exe\" \"tools\\dispatch.py\" --fork %fork% --arch %ARCH% --denoise %DENOISE% --tonemap %tonemap% --crf %CRF%{autocrop_flag} --ssimu2 \"%SSIMU2_TOOL%\" %VERBOSE% --ssimu2-cpu-workers %SSIMU2_WORKERS% --resume --fast-speed 8 --final-speed %FINAL_SPEED% --workers %WORKER_COUNT% --fast-params \"%FAST_PARAMS%\" --final-params \"%FINAL_PARAMS%\"\n\n"
+        script += f"\"VapourSynth\\python.exe\" \"tools\\dispatch.py\" --fork %fork% --arch %ARCH% --denoise %DENOISE% --tonemap %tonemap% --crf %CRF%{autocrop_flag} --ssimu2 \"%SSIMU2_TOOL%\" %VERBOSE% --ssimu2-cpu-workers %SSIMU2_WORKERS% --resume --fast-speed 10 --final-speed %FINAL_SPEED% --workers %WORKER_COUNT% --fast-params \"%FAST_PARAMS%\" --final-params \"%FINAL_PARAMS%\"\n\n"
     else:
         script += f"\"VapourSynth\\python.exe\" \"tools\\av1an-dispatch.py\" --resume %VERBOSE% --fork %fork% --arch %ARCH% --denoise %DENOISE% --tonemap %tonemap%{autocrop_flag} --crf %CRF% --workers %WORKER_COUNT% --final-speed %FINAL_SPEED% --final-params \"%av1an_settings%\"\n\n"
 
@@ -1221,7 +1030,7 @@ def build_script(cfg):
     # Put it in the root folder (one directory up from tools)
     root_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     file_path = os.path.join(root_dir, output_filename)
-
+    
     with open(file_path, 'w') as f:
         f.write(script)
     return output_filename, file_path
@@ -1250,21 +1059,28 @@ def main():
         print("--------------------------------------------------------")
         print("How should the encoder approach your video?\n")
         print("  1: Auto-Boost")
-        print("     Two pass encoding with visual metrics. The first pass is")
-        print("     a fast-speed preview to measure quality. The second pass")
-        print("     uses those measurements to fine-tune the final encode")
-        print("     automatically. Can potentially produce better results.\n")
+        print_wrapped("Two pass encoding with visual metrics. The first pass is a fast-speed preview to measure quality. The second pass uses those measurements to fine-tune the final encode automatically. Can potentially produce better results.", "     ")
         print("  2: Av1an Single Pass")
-        print("     Encodes the video once, straight through.")
-        print("     Good if you want faster turnaround.")
-        print("     ")
-        print("  3: Setup advanced tools\n")
-        print("  NOTE: If your video has a lot of grain, pick Av1an Single Pass. Auto-Boost can")
-        print("  mistake the grain for fine detail and try to preserve it, which wastes bitrate")
-        print("  and makes your final file much larger than it needs to be.\n")
-        mode_choice = input("Select [1/2/3]: ").strip()
+        print_wrapped("Encodes the video once, straight through. Good if you want faster turnaround.", "     ")
+        print("  3: Quality Target")
+        print_wrapped("You pick a visual quality score instead of a CRF. Each scene is test-encoded and measured to find the CRF that reaches that score. Supports SSIMULACRA2, CVVDP and butteraugli. Needs a GPU.", "     ")
+        print("  4: Auto-Boost-Essential")
+        print_wrapped("Trix's original Auto-Boost script, optimized for speed and consistency. A fast first pass finds and scores each scene (XPSNR), then the final pass adjusts the CRF scene by scene. For svt-av1 forks with built-in scene change detection. SDR only.", "     ")
+        print("  5: Setup advanced tools\n")
+        print_wrapped("NOTE: If your video has a lot of grain, pick Av1an Single Pass. Auto-Boost can mistake the grain for fine detail and try to preserve it, which wastes bitrate and makes your final file much larger than it needs to be.", "  ")
+        mode_choice = input("Select [1/2/3/4/5]: ").strip()
 
         if mode_choice == "3":
+            if build_quality_target(forced_workers):
+                return
+            continue
+
+        if mode_choice == "4":
+            if build_auto_boost_essential():
+                return
+            continue
+
+        if mode_choice == "5":
             result = advanced_tools_menu()
             # A tuple is the rescale page sending us into these questions with a
             # worker count already chosen. Checked before the plain truthiness
@@ -1295,16 +1111,20 @@ def main():
     print("  3: hdr         -- Best for: HDR or SDR Live Action")
     print("                    Specifically designed to retain live action")
     print("                    detail and grain.\n")
-    print("  4: custom      -- For advanced users only.")
+    print("  4: tritium     -- Best for: Anime or Live Action")
+    print("                    Merges -HDR plus -Essential's scene detection")
+    print("                    and auto-tiling, with built-in denoising.")
+    print("                    The merger of forks. Made for tweakers.\n")
+    print("  5: custom      -- For advanced users only.")
     print("                    Use your own custom encoder binary.")
     print("                    Place SvtAv1EncApp.exe in:")
     print("                    tools\\av1an\\svt-av1 forks\\custom\n")
-    fork_choice = input("Select [1-4]: ").strip()
-    fork_map = {"1": "5fish", "2": "essential", "3": "hdr", "4": "custom"}
+    fork_choice = input("Select [1-5]: ").strip()
+    fork_map = {"1": "5fish", "2": "essential", "3": "hdr", "4": "tritium", "5": "custom"}
     fork = fork_map.get(fork_choice, "essential")
 
     arch_value = "x86-64-v3"
-    if fork in ("5fish", "essential"):
+    if fork in ("5fish", "essential", "hdr", "tritium"):
         print("\n--------------------------------------------------------")
         print("CPU Build")
         print("--------------------------------------------------------")
@@ -1335,23 +1155,24 @@ def main():
         arch_value = ARCH_BY_CHOICE.get(arch_choice, ARCH_BY_CHOICE[default_choice])
         save_arch(arch_value)
 
-    # --- HDR Handling (SVT-AV1-HDR fork only; other forks are asked at the end) ---
+    # --- HDR Handling (HDR-capable forks: hdr, tritium; other forks are asked at the end) ---
     tonemap_value = "False"
-    if fork == "hdr":
+    if fork in ("hdr", "tritium"):
+        fork_label = "SVT-AV1-HDR" if fork == "hdr" else "SVT-AV1-Tritium"
         print("\n--------------------------------------------------------")
-        print("HDR Handling (SVT-AV1-HDR fork)")
+        print(f"HDR Handling ({fork_label} fork)")
         print("--------------------------------------------------------")
         print("How should HDR source content be handled?\n")
         print("  1: Auto detect SDR/HDR content")
         print("     MediaInfo detects each source. SDR sources get standard")
         print("     BT.709/BT.601 color settings. HDR sources automatically get")
-        print("     matching SVT-AV1-HDR color settings (primaries, transfer,")
+        print("     matching HDR color settings (primaries, transfer,")
         print("     matrix, mastering display, content light) -- HDR stays HDR.\n")
         print("  2: Tonemap HDR to SDR")
-        print("     HDR sources are converted to SDR (BT.709) via libplacebo")
-        print("     inside the VapourSynth script. Uses GPU. SDR sources are")
-        print("     encoded normally. GPU/iGPU 2016 or newer required.")
-        print("     Not currently compatible with Intel GPUs.\n")
+        print("     HDR sources are converted to SDR (BT.709) inside the")
+        print("     VapourSynth script. SDR sources are encoded normally.")
+        print("     On first run, a one-time benchmark encodes with both")
+        print("     vs-placebo (GPU) and vszip (CPU) and keeps the faster one.\n")
         hdr_handling_choice = input("Select [1/2] (Press Enter for 1): ").strip()
         if hdr_handling_choice == "2":
             tonemap_value = "True"
@@ -1361,7 +1182,8 @@ def main():
         print(f"\n{BLUE}--------------------------------------------------------")
         print("5fish Denoise Recommendation")
         print(f"--------------------------------------------------------{RESET}")
-        print("For 5fish, denoise=True will be enabled in settings.txt.")
+        print("For 5fish, denoise=True will be enabled in settings.txt,")
+        print("unless you turn on Motion-Compensated Denoise below (then it is set to False).")
         print("The .bat scripts have the ability to edit denoise= in settings.txt")
         print("This is highly recommended with:")
         print("denoise_setting=src = DFTTest().denoise(src, {0.00:0.30, 0.40:0.30, 0.60:0.60, 0.80:1.50, 1.00:2.00}, planes=[0, 1, 2])\n")
@@ -1408,6 +1230,46 @@ def main():
         fidelity_value = val
 
     grain_value = "clean"
+    if fork in GRAIN_CHOICE_FORKS:
+        print("\n--------------------------------------------------------")
+        print(f"Grain Synthesis ({fork} fork)")
+        print("--------------------------------------------------------")
+        print("AV1 grain synthesis adds a layer of grain to the video as it")
+        print("plays. This hides banding (the visible stripes that can appear")
+        print("in skies and dark scenes) and gives the encode a more natural")
+        print("look that more closely matches the source video.\n")
+        print("  1: Photon noise (default)")
+        print("     Adds the same light grain to every video. Use it for")
+        print("     clean or lightly grainy sources; choose 2 or 3 if your")
+        print("     source is visibly grainy.\n")
+        print("  2: Auto film grain -- for videos with visible grain.")
+        print("     The encoder measures how grainy your video is and adds")
+        print("     a matching amount of grain.\n")
+        print("  3: Manual film grain -- a fixed, medium amount of grain.")
+        print("     Same idea as 2, but the amount is always the same instead")
+        print("     of measured. Use it if 2 looks too strong or too weak.\n")
+        choice = input("Select [1/2/3] (Press Enter for 1, photon noise): ").strip()
+        grain_value = {"2": "auto", "3": "film"}.get(choice, "clean")
+
+    mc_denoise_value = False
+    if fork in MC_DENOISE_FORKS:
+        print("\n--------------------------------------------------------")
+        print(f"Motion-Compensated Denoise ({fork} fork)")
+        print("--------------------------------------------------------")
+        print("The encoder can denoise the video itself, comparing each frame")
+        print("with its neighbours so that real detail is kept while noise is")
+        print("removed. Suggested for Av1an Single Pass mode only.\n")
+        print("  1: Off (default)")
+        print("     Keep the video as it is. The safe choice if unsure.\n")
+        print("  2: On")
+        print("     Remove noise during the encode. Try it for noisy or")
+        print("     grainy videos.\n")
+        print(f"{RED}NOTE: If your video has a lot of grain, pick Av1an Single Pass. Auto-Boost can")
+        print("mistake the grain for fine detail and try to preserve it, which wastes bitrate")
+        print(f"and makes your final file much larger than it needs to be.{RESET}\n")
+        mcd_choice = input("Select [1/2] (Press Enter for 1, off): ").strip()
+        mc_denoise_value = mcd_choice == "2"
+
     if fork == "hdr":
         print("\n--------------------------------------------------------")
         print("STEP 4 OF 5: Film Grain / Noise Handling (hdr fork)")
@@ -1494,19 +1356,21 @@ def main():
     print("\n--------------------------------------------------------")
     print("One-Time Worker Optimization Benchmark")
     print("--------------------------------------------------------")
-    print("Optimize av1an svt-av1 and ssim2 worker count for this bat")
-    print("script with one-time benchmark? This will target proper cpu")
-    print("and gpu saturation for your svt-av1 preset and any filtering.\n")
-    print("  1: Yes -- On first launch, this .bat runs a one-time benchmark")
-    print("            using YOUR chosen encoder preset/params and any")
-    print("            settings.txt filtering. The tuned worker counts are")
-    print("            saved inside this .bat and reused on every run.")
+    print("Optimize the av1an worker count for this exact bat file?")
+    print("This targets proper CPU saturation for your svt-av1 preset,")
+    print("encoder settings and any settings.txt filtering.\n")
+    print("  1: Yes -- av1an benchmarks the worker count itself before")
+    print("            each encode, on the real scenes with YOUR encoder")
+    print("            preset/params (the same one Quality Target can use).")
+    if mode == "autoboost":
+        print("            The SSIMU2 metric worker count is also tuned once")
+        print("            on first launch and saved inside this .bat.")
     print("  2: No  -- Use the standard shared worker calculation\n")
     optimize_input = input("Select [1 Yes / 2 No] (Press Enter for No): ").strip()
     optimize_workers = optimize_input == "1"
 
     # --- HDR Handling (non-HDR forks, asked last) ---
-    if fork != "hdr":
+    if fork not in ("hdr", "tritium"):
         print("\n--------------------------------------------------------")
         print("HDR Handling")
         print("--------------------------------------------------------")
@@ -1516,10 +1380,10 @@ def main():
         print("     Sources are encoded as-is. SDR sources get standard")
         print("     BT.709/BT.601 color settings when detected.\n")
         print("  2: Tonemap HDR to SDR")
-        print("     HDR sources are converted to SDR (BT.709) via libplacebo")
-        print("     inside the VapourSynth script. Uses GPU. SDR sources are")
-        print("     encoded normally.")
-        print("     GPU/iGPU 2016 or newer required. Not compatible with Intel GPU\n")
+        print("     HDR sources are converted to SDR (BT.709) inside the")
+        print("     VapourSynth script. SDR sources are encoded normally.")
+        print("     On first run, a one-time benchmark encodes with both")
+        print("     vs-placebo (GPU) and vszip (CPU) and keeps the faster one.\n")
         sdr_handling_choice = input("Select [1/2] (Press Enter for the default of 1): ").strip()
         if sdr_handling_choice == "2":
             tonemap_value = "True"
@@ -1548,6 +1412,7 @@ def main():
         "speed": speed,
         "fidelity": fidelity_value,
         "grain": grain_value,
+        "mc_denoise": mc_denoise_value,
         "tonemap": tonemap_value,
         "denoise": denoise_value,
         "autocrop": use_autocrop,
@@ -1568,11 +1433,6 @@ def main():
         print(f"This .bat encodes with {forced_workers} worker(s), set on the rescale page. The line")
         print("that does it is near the top of the worker section, marked WORKER COUNT")
         print("OVERRIDE - edit or delete it there to change it.")
-        print("")
-    if vpy_template.lossless_mode_active():
-        print(f"{BLUE}Lossless intermediary mode is on, so this .bat filters each video")
-        print("once into temp\\lossless and encodes from that file. Nothing extra to")
-        print(f"run, and only one of those files is on the drive at a time.{RESET}")
         print("")
     print("Want to tweak the settings manually? Open the .bat file in Notepad++.")
     print("-------------------------------------------------------------------------------")

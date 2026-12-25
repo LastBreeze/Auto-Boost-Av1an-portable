@@ -70,6 +70,24 @@ VIDEO_DEFAULT_EXTS = {
 }
 TEMP_DIR_NAME = "cropdetect-temp"
 
+
+def bundled_tool(name: str) -> str:
+    """The package's own tools\\av1an\\<name>.exe, else <name> from PATH.
+
+    Callers must not rely on PATH: a .bat whose PATH line pointed one folder too
+    high left ffprobe unfindable, every probe raised FileNotFoundError and crop
+    detection quietly came back as "no crop".
+    """
+    script_dir = Path(__file__).resolve().parent
+    for candidate in (script_dir / "av1an" / f"{name}.exe", script_dir / "av1an" / name):
+        if candidate.is_file():
+            return str(candidate)
+    return shutil.which(name) or name
+
+
+FFMPEG = bundled_tool("ffmpeg")
+FFPROBE = bundled_tool("ffprobe")
+
 @dataclass
 class VideoInfo:
     path: Path
@@ -118,14 +136,19 @@ def run_cmd(cmd: List[str], timeout: int = 120) -> subprocess.CompletedProcess:
 
 def ffprobe_info(path: Path) -> Optional[VideoInfo]:
     cmd = [
-        "ffprobe", "-v", "error",
+        FFPROBE, "-v", "error",
         "-select_streams", "v:0",
         "-show_entries", "stream=width,height:format=duration",
         "-of", "json",
         str(path)
     ]
-    p = run_cmd(cmd, timeout=60)
+    try:
+        p = run_cmd(cmd, timeout=60)
+    except (OSError, subprocess.SubprocessError) as e:
+        print(f"Error: could not run ffprobe ({FFPROBE}): {e}", file=sys.stderr)
+        return None
     if p.returncode != 0:
+        print(f"Error: ffprobe failed on {path}: {(p.stderr or '').strip()[:300]}", file=sys.stderr)
         return None
 
     try:
@@ -182,11 +205,15 @@ def load_settings() -> dict:
 def run_cropdetect_segment(video: Path, ss: float, seg: float, fps: float, limit: float, round_to: int) -> List[Tuple[int, int, int, int]]:
     vf = f"fps={fps},format=yuv444p,cropdetect=limit={limit}:round={round_to}:reset=0"
     cmd = [
-        "ffmpeg", "-hide_banner", "-loglevel", "info",
+        FFMPEG, "-hide_banner", "-loglevel", "info",
         "-ss", f"{ss:.3f}", "-i", str(video), "-t", f"{seg:.3f}",
         "-vf", vf, "-an", "-sn", "-dn", "-f", "null", "-"
     ]
-    p = run_cmd(cmd, timeout=max(60, int(seg * 10) + 30))
+    try:
+        p = run_cmd(cmd, timeout=max(60, int(seg * 10) + 30))
+    except (OSError, subprocess.SubprocessError) as e:
+        print(f"Error: could not run ffmpeg ({FFMPEG}): {e}", file=sys.stderr)
+        return []
     text = (p.stderr or "") + "\n" + (p.stdout or "")
     crops = []
     for m in CROP_RE.finditer(text):

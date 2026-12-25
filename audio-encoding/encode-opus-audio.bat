@@ -58,5 +58,6 @@ del *.dts >nul 2>&1
 del *.aac >nul 2>&1
 del *.opus >nul 2>&1
 del *.wav >nul 2>&1
+if exist "_opus_intermediate" rmdir /s /q "_opus_intermediate"
 
 pause

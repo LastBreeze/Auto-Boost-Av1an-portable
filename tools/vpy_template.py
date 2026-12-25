@@ -64,7 +64,6 @@ Consumers:
   * av1an-dispatch.py     (Av1an single pass)
   * condor-dispatch.py    (Condor; reuses av1an-dispatch's .vpy builder)
   * template-preview.py   (video-input\\template-preview.bat)
-LQTC decodes without VapourSynth, so it ignores this file.
 """
 
 import hashlib
@@ -763,7 +762,7 @@ def crop_comment(rescale=None):
 
 
 TONEMAP_COMMENT = """# HDR to SDR: the .bat --tonemap flag does not apply to a template, so do it
-# here. On AMD and NVIDIA:
+# here. src_csp must match the source: 1 = HDR10 (PQ), 2 = HLG. On AMD and NVIDIA:
 #     src = core.placebo.Tonemap(src, src_csp=1, dst_csp=0, dynamic_peak_detection=1, gamut_mapping=1, tone_mapping_function=1)
 #     src = src.resize.Bicubic(format=vs.YUV420P16, matrix_s="709")
 #     src = src.std.SetFrameProps(_Matrix=1, _Transfer=1, _Primaries=1)
@@ -1007,6 +1006,8 @@ def build_template_text(settings, dehalo_values, fine_dehalo_values, crop_values
     do_downscale = _is_true(settings, "downscale")
 
     denoise_line = settings.get("denoise_setting", "").strip() if do_denoise else ""
+    denoise_first = ((do_dehalo or do_fine_dehalo)
+                     and not _is_true(settings, "forcelast"))
     deband_line = settings.get("deband_setting", "").strip() if do_deband else ""
 
     imports = ["import vapoursynth as vs",
@@ -1025,17 +1026,19 @@ def build_template_text(settings, dehalo_values, fine_dehalo_values, crop_values
     if "DFTTest" in denoise_line or "DFTTest" in deband_line:
         imports.append("from vsdenoise import DFTTest")
 
-    # Rescale, denoise, either dehalo, deband - the same order the generated
+    # Rescale, denoise, either dehalo, deband when a dehalo is on (and forcelast
+    # is not True); rescale, deband, denoise otherwise - the same order the generated
     # scripts use, so a template and a generated .vpy built from one settings.txt
     # still describe the same chain.
     #
     # The rescale, when the template was written with one, is first because it
-    # rebuilds the line art, and denoising or dehaloing before it would smear the
-    # detail it works from. The dehalos come
-    # after denoise rather than before it: run on a noisy clip they sharpen the
-    # edges of the grain, and the denoiser then has more to remove.
+    # rebuilds the line art, and dehaloing or denoising before it would smear the
+    # detail it works from. Deband runs before denoise so it works on the
+    # original gradients rather than ones the denoiser has already smoothed. With a
+    # dehalo on, denoise moves first: run on a noisy clip the dehalo sharpens the
+    # edges of the grain. settings.txt forcelast=True keeps denoise last anyway.
     body = list(live_rescale_lines(rescale, num_streams)) if rescale else []
-    if denoise_line:
+    if denoise_line and denoise_first:
         body.append(denoise_line)
     if do_dehalo:
         body.append(
@@ -1053,6 +1056,8 @@ def build_template_text(settings, dehalo_values, fine_dehalo_values, crop_values
             "contra={contra}, edgemask={edgemask})".format(**fine_dehalo_values))
     if deband_line:
         body.append(deband_line)
+    if denoise_line and not denoise_first:
+        body.append(denoise_line)
 
     lines = [header_text(rescale, num_streams, lossless).rstrip("\n"), ""]
     lines.extend(imports)
@@ -1080,7 +1085,7 @@ def build_template_text(settings, dehalo_values, fine_dehalo_values, crop_values
     return "\n".join(lines) + "\n"
 
 
-# placebo.Resample takes libplacebo's own filter names, which are not all spelled
+# vszip.Resample takes libplacebo's own filter names, which are not all spelled
 # the way settings.txt spells them.
 KERNEL_MAP = {
     "hermite": "hermite",
@@ -1125,12 +1130,12 @@ def _downscale_lines(settings):
     width -= width % 2
     if height > 0:
         height -= height % 2
-        return [f"src = core.placebo.Resample(src, {width}, {height}, filter='{kernel}')"]
+        return [f"src = core.vszip.Resample(src, {width}, {height}, filter='{kernel}')"]
 
     return [
         f"new_width = {width}",
         "new_height = new_width * src.height // src.width // 2 * 2",
-        f"src = core.placebo.Resample(src, new_width, new_height, filter='{kernel}')",
+        f"src = core.vszip.Resample(src, new_width, new_height, filter='{kernel}')",
     ]
 
 

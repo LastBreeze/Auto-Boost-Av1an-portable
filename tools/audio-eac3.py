@@ -53,7 +53,8 @@ def load_settings():
         "5.1": "448",
         "2.1": "320",
         "2.0": "224",
-        "zlib-subtitles": "False"
+        "zlib-subtitles": "False",
+        "discard-lossy-audio": "False"
     }
 
     if not SETTINGS_FILE.exists():
@@ -83,6 +84,10 @@ def setting_is_enabled(key):
 # heavily-typeset ASS tracks a lot, but not every player supports compressed
 # tracks (Jellyfin shows them as gibberish).
 SUBTITLE_COMPRESSION = "zlib" if setting_is_enabled("zlib-subtitles") else "none"
+
+# When enabled, audio tracks that were not re-encoded (preserved lossy tracks
+# such as AC3/AAC/DTS core) are dropped; only the newly encoded EAC3 tracks are muxed.
+DISCARD_LOSSY_AUDIO = setting_is_enabled("discard-lossy-audio")
 
 def run_command(cmd, capture_output=False):
     """Run a subprocess command safely without bleeding stderr to console."""
@@ -363,11 +368,6 @@ def worker_eac3(slot_id):
         
         status_suffix = ""
 
-        # Mono -> Stereo Upmix Ability
-        if channels == "1":
-            cmd.extend(['-ac', '2'])
-            status_suffix = " (Mono->Stereo)"
-
         cmd.append(str(output_file))
 
         slot_status[slot_id] = f"{slot_id+1}: [EAC3] {fname}.. Init ({display_ch} @ {bitrate_str}){status_suffix}"
@@ -515,6 +515,13 @@ def mux_final_files(copy_titles_for_encoded):
         cmd.append(str(mkv_path))
 
         sorted_ids = sorted(track_candidates.keys())
+
+        discard_unencoded = DISCARD_LOSSY_AUDIO
+        if discard_unencoded and not any(
+                track_candidates[t]['eac3'] and track_candidates[t]['orig'] for t in sorted_ids):
+            print("  ! discard-lossy-audio is on, but no tracks were encoded for this file. "
+                  "Keeping original audio so the output is not left without audio.")
+            discard_unencoded = False
         
         for tid in sorted_ids:
             cand = track_candidates[tid]
@@ -526,6 +533,9 @@ def mux_final_files(copy_titles_for_encoded):
 
             original_title = audio_track_titles.get(tid, "")
             is_eac3 = bool(cand['eac3'] and cand['orig'])
+            if discard_unencoded and not is_eac3:
+                print(f"  - Track {tid}: discarded (not encoded, discard-lossy-audio=True)")
+                continue
             title_flag = original_title if (not is_eac3 or copy_titles_for_encoded) else ""
             
             delay_ms = get_track_delay_ms(mkv_path, tid)

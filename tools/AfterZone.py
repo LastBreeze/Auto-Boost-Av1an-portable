@@ -9,12 +9,11 @@ Both encoders this package ships are supported, and which one produced an
 encode is read off the working folder it left behind rather than guessed:
 
     .<hash>\\chunks.json + .<hash>\\done.json + encode\\NNNNN.ivf   av1an
-    .<hash>\\cmd.txt     + .<hash>\\done.txt  + encode\\NNNN.obu    LQTC
+    <name>-condor.json + <name>-condor\\scenes\\NNNNN.ivf            Condor
 
-The two halves of this file mirror each other: the av1an notes are immediately
-below, the LQTC ones are at "LQTC working folders" further down. Everything in
-between - the zones file, the bitrate analysis, the plan, the split logic and
-the in-progress marker - is shared.
+The av1an notes are immediately below, the Condor ones at "Condor working
+folders" further down. Everything else - the zones file, the bitrate analysis,
+the plan, the split logic and the in-progress marker - is shared.
 
 How it works (av1an)
 --------------------
@@ -75,57 +74,24 @@ range: multi-pass chunks (both pieces would share one --stats file) and
 chunks whose source_cmd has no frame range AfterZone recognizes.  Either way
 it prints exactly which frames are affected before it changes anything.
 
-How it works (LQTC)
--------------------
-LQTC keeps the same kind of working folder, also under --keep, but everything
-in it is its own format and its zones are native: the scene list doubles as the
-zones file, because anything written after the start frame on a line is passed
-to the encoder for that scene alone.  So AfterZone writes the zone's parameters
-onto the scene's line, deletes that chunk's line from done.txt, moves its
-encode\\NNNN.obu aside and re-runs the command LQTC recorded in cmd.txt, which
-resumes at every chunk done.txt no longer lists.  Splitting works the same way
-as for av1an - a zone edge inside a scene inserts a new start frame - and
-renumbers the later chunks, which is why done.txt, chunks.json and the .obu
-files are renumbered with it.  See "LQTC working folders" below for the layout.
-
-An LQTC encode chooses its own CRF per scene with the quality target search, so
-a zone that sets --crf overrides that search for the scenes it covers, and a
-zone that does not sets everything else and lets the search run again.
-
-That scene file is the whole zone mechanism for LQTC -- nothing else AfterZone
-writes carries a single encoder parameter -- which makes losing it the one
-failure that cannot be noticed while it is happening. A scene list that keeps
-its frame numbers and loses its parameters still resumes cleanly, still
-re-encodes every chunk the plan freed, and reproduces the encode that was
-already there chunk for chunk: hours of work, no error, and an output the same
-size as the one it replaced. So it is not assumed to have been written. Before
-anything is touched the file is proved writable (Windows refuses to open a
-read-only file for writing, and the attribute survives being moved to temp\\ and
-staged back, so make_writable clears it first); it is read back and compared
-against the plan the moment it is written; and it is compared again against the
-file the recorded command actually names, immediately before LQTC is launched.
-Any mismatch stops the run while the backups are still good. A resumed run
-cannot write zones by definition, so it reports how many scenes carry
-parameters and asks before encoding when the answer is none.
-
 zones.txt format (one zone per line, blank lines and #-comments ignored):
 
     start_frame end_frame encoder [reset] encoder_params
     0 2157 svt-av1 --crf 28 --psy-rd 0.6
     31769 -1 svt-av1 --crf 30 --tf-strength 3
 
-end_frame is exclusive; -1 means "to the end of the video".  Without the
-optional `reset` keyword the zone's params are MERGED onto the params that
-chunk was originally encoded with (matching flags are replaced, new flags are
-appended), so you only need to list what you want to change.  With `reset`,
-the zone's params replace the chunk's params completely.  Every parameter is
-passed to the encoder, which is how the .bat files in this package already
-handle things like --photon-noise.
+end_frame is exclusive; -1 means "to the end of the video".
 
-For LQTC the merge is done by the encoder rather than here: a scene's own
-parameters are applied on top of the global ones the encode was started with,
-so a zone line only ever has to name what it changes.  `reset` therefore has
-nothing to act on and is ignored (with a warning) for LQTC encodes.
+For an av1an encode a zone line is the COMPLETE set of encoder settings for
+its frames: it is passed to av1an exactly as written, and nothing is carried
+over from the parameters the chunk was originally encoded with.  A generated
+zones file starts every line from those original parameters, so edit the
+values and keep the flags.  AfterZone warns about any flag the encode used
+that a line leaves out.  `reset` is accepted and changes nothing here.
+
+For a Condor encode the zone's params are MERGED onto the scene's own
+(matching flags are replaced, new flags are appended), so a line only needs
+what it changes; with `reset` they replace the scene's params completely.
 
 Output goes to video-output\\<name>-afterzone.mkv.  The original
 video-output\\<name>-output.mkv is never touched, so you can compare them.
@@ -160,10 +126,14 @@ to its plan and the prompt that starts the encode, which is the whole point of
 the second run, so nothing is allowed in between:
 
     1 - Encode: re-encode the chunks in the plan above
-    2 - Start over: measure again and replace the zones file
+    2 - Start over: measure again and replace the zones files
     3 - Exit without changing anything
 
-Encode is answered once for the run, not once per file.  The plan for each file
+Encode is answered once for the run, not once per file.  So is Start over: it
+replaces the zones file of every file in the batch, not just the one on screen,
+and asks the zone questions once for all of them if you want.  Start over means
+from scratch: a file whose AfterZone encode was interrupted is not resumed -- the
+encode is discarded and its working folder put back as it was before it.  The plan for each file
 is still printed as it is reached, but a folder of episodes is approved with one
 keypress and then left to finish.
 
@@ -188,11 +158,6 @@ the first chunk it has no completion record for.  So the window can be closed
 in the middle of an encode, and running AfterZone.bat again picks it up where
 it stopped.  The marker is deleted once the result is muxed into video-output.
 
-For LQTC that also covers moving its working folder and scene file back into
-video-input, which is the only place it looks for them.  That is a move rather
-than an edit, so it happens on a resumed run too, and the pair is returned to
-temp\\ once the result is muxed.
-
 Worker count
 ------------
 Every .bat in this package writes a tools\\bat-used-<name>.bat.txt marker as it
@@ -203,16 +168,13 @@ with.  The name of that .bat is remembered in tools\\afterzone-lastbat.txt,
 because AfterZone.bat clears tools\\bat*.txt before this script starts.  With
 no .bat to read, tools\\workercount-config.txt is used exactly as before.
 
-None of that applies to an LQTC encode: its worker count is part of the command
-line in cmd.txt, which AfterZone re-runs unchanged, so the re-encode always uses
-the same -w and -v the encode itself ran with.
-
-Run this via AfterZone.bat (it sets PATH and the encoder-settings tag).
+Run this via AfterZone.bat (it sets PATH).
 """
 
 import copy
 import glob
 import json
+import ntpath
 import os
 import re
 import shlex
@@ -221,12 +183,9 @@ import stat
 import struct
 import subprocess
 import sys
-import tempfile
 import time
 from collections import Counter
 from pathlib import Path
-from xml.etree import ElementTree
-from xml.sax.saxutils import escape as xml_escape
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -244,25 +203,11 @@ RESET = "\033[0m"
 
 VIDEO_EXTS = (".mkv", ".mp4", ".m2ts")
 
-# LQTC names its chunk files with four digits and writes Annex B OBU streams,
-# where av1an writes five digits and .ivf. Both numberings have to stay
-# contiguous from zero, because both concat steps just sort the folder.
-LQTC_CHUNK_EXT = "obu"
-LQTC_INDEX_WIDTH = 4
+# av1an and Condor name their chunk files with five digits. The numbering has
+# to stay contiguous from zero, because the concat step just sorts the folder.
 AV1AN_INDEX_WIDTH = 5
 
-# LQTC's scene list, kept next to the input while the encode runs. Its lines are
-# "<start_frame> [encoder params for this scene]", so it is both the scene list
-# and the zones file.
-LQTC_SCENE_SUFFIX = "_scd.txt"
-
-# val_scenes() in tools\lqtc-build\src\chunk.rs refuses to start when any scene
-# is longer than this, so a scene file AfterZone writes has to respect it too.
-# Splitting only ever shortens scenes, so this is really a check on what was
-# already there.
-LQTC_MAX_SCENE_FRAMES = 300
-
-# Condor (tools\av1an\condor.exe) is a fork of av1an, but it keeps everything in
+# Condor (now av1an 1.0, tools\av1an\av1an.exe) is a rewrite of av1an that keeps everything in
 # one file: condor.json holds the scene list, the per-scene encoder parameters,
 # the quantizer Target Quality settled on, and the encoded byte counts. There is
 # no chunks.json and no done.json to keep in step with each other.
@@ -461,7 +406,7 @@ def fs_path(path):
     . and .. first, which is what abspath() leaves behind.
 
     For os/shutil/open calls only. A prefixed path must never be written into
-    a config file, a scene list or a command line: av1an, LQTC and ffmpeg do
+    a config file, a scene list or a command line: av1an and ffmpeg do
     not all understand it, and condor writes its own prefixes (which
     windows_path_to_local strips back off).
     """
@@ -487,11 +432,7 @@ def make_writable(path):
     move preserves it, so it survives being parked in temp\\ and staged back.
 
     Nothing here needs the attribute kept, and losing the write is far worse
-    than losing the flag. That is not hypothetical for the LQTC scene file: it
-    is written last, after the chunks have already been moved aside and the
-    state files rewritten, and a scene list that keeps its frame numbers and
-    loses its zone parameters re-encodes every freed chunk to exactly what it
-    already was.
+    than losing the flag.
     """
     path = fs_path(path)
     try:
@@ -751,8 +692,7 @@ def find_last_encode_bat(tools_dir, root_dir):
 
     Every .bat here drops a tools\\bat-used-<name>.bat.txt marker as it starts,
     so the newest marker names the .bat that ran last. AfterZone.bat drops one
-    too (av1an-tag.py needs it to find the encoder-settings lines), so its own
-    marker is skipped. Returns (None, "") when nothing identifies a .bat.
+    too, so its own marker is skipped. Returns (None, "") when nothing identifies a .bat.
     """
     markers = glob.glob(os.path.join(tools_dir, "bat-used-*.txt"))
     markers.sort(key=lambda path: os.path.getmtime(path), reverse=True)
@@ -893,7 +833,7 @@ def params_summary(base_tokens, new_tokens):
             changes.append(f"{flag} {before[flag]} -> {value}")
     for flag in before:
         if flag not in after:
-            changes.append(f"-{flag}")
+            changes.append(f"dropped {flag}")
     return ", ".join(changes) if changes else "no change"
 
 
@@ -984,31 +924,22 @@ class Job:
     """One input video plus the encoder working folder that produced it."""
 
     def __init__(self, source, work_dir, hash_dir, chunks, done, kind="av1an",
-                 rest_dir=None, config_path=None):
+                 config_path=None):
         self.source = source                  # video-input\name.mkv
-        self.kind = kind                      # "av1an", "lqtc" or "condor"
+        self.kind = kind                      # "av1an" or "condor"
         # The encoder's cwd for the original run, and the cwd AfterZone re-runs
         # it in:
         #   temp\name      av1an, Auto-Boost .bat files
-        #   video-input    av1an-only .bat files, and every LQTC encode
+        #   video-input    av1an-only .bat files
         self.stem = Path(source).stem
         self.work_dir = work_dir
         self.hash_dir = hash_dir              # work_dir\.3926ad3 (the temp folder)
         self.chunks_path = chunks             # chunks.json, both encoders
-        self.done_path = done                 # done.json (av1an) / done.txt (LQTC)
-        # LQTC only: its working folder has to sit next to the input to be
-        # found again, but lqtc-dispatch.py parks it in temp\ once the encode is
-        # over. This is where it rests between runs; hash_dir is where it is
-        # right now.
-        self.rest_dir = rest_dir
+        self.done_path = done                 # done.json (av1an)
         # Condor only: temp\<name>-condor.json, which is chunks.json, done.json
         # and the encoder parameters all in one. hash_dir is temp\<name>-condor,
         # the --temp folder holding scenes\.
         self.config_path = config_path
-
-    @property
-    def is_lqtc(self):
-        return self.kind == "lqtc"
 
     @property
     def is_condor(self):
@@ -1017,12 +948,10 @@ class Job:
     @property
     def encoder_name(self):
         """How this encoder is named in messages."""
-        return {"lqtc": "LQTC", "condor": "Condor"}.get(self.kind, "av1an")
+        return "Condor" if self.is_condor else "av1an"
 
     @property
     def index_width(self):
-        if self.is_lqtc:
-            return LQTC_INDEX_WIDTH
         if self.is_condor:
             return CONDOR_INDEX_WIDTH
         return AV1AN_INDEX_WIDTH
@@ -1030,8 +959,6 @@ class Job:
     @property
     def chunk_ext(self):
         """The extension of a finished chunk file, for messages."""
-        if self.is_lqtc:
-            return LQTC_CHUNK_EXT
         if self.is_condor:
             return CONDOR_CHUNK_EXT
         return "ivf"
@@ -1040,7 +967,7 @@ class Job:
     def chunk_dir(self):
         """The folder finished chunk files live in.
 
-        av1an and LQTC both use encode\\; Condor writes to the scenes\\ folder
+        av1an uses encode\\; Condor writes to the scenes\\ folder
         named by parallel_encoder.scenes_directory in its config.
         """
         return os.path.join(self.hash_dir,
@@ -1049,15 +976,6 @@ class Job:
     def chunk_label(self, index):
         """A chunk's name in encode\\, without the extension."""
         return f"{index:0{self.index_width}d}"
-
-    @property
-    def cmd_path(self):
-        """LQTC only: the command line the encode was started with."""
-        return os.path.join(self.hash_dir, "cmd.txt")
-
-    def scene_path_in(self, directory):
-        """LQTC only: where the scene list lives when parked in `directory`."""
-        return os.path.join(directory, f"{self.stem}{LQTC_SCENE_SUFFIX}")
 
 
 def hash_dirs_in(directory):
@@ -1136,429 +1054,8 @@ def hash_dir_matches(hash_dir, stem):
 
 
 # ---------------------------------------------------------------------------
-# LQTC working folders
+# probing
 # ---------------------------------------------------------------------------
-
-# LQTC (tools\LQTC\lqtc-*.exe, source in tools\lqtc-build\src) is a single
-# self-contained binary: it does its own decoding, scene detection, chunking,
-# CRF search and muxing, so its working folder looks nothing like av1an's even
-# though it is there for the same reason.
-#
-#   .<hash>\cmd.txt     the exact command line the encode was started with.
-#                       On resume LQTC reads this and IGNORES whatever it was
-#                       given on the command line (get_saved_args() in
-#                       lqtc-build\src\main.rs), so the only honest way to
-#                       continue an encode is to run this file verbatim - which
-#                       is exactly what AfterZone does.
-#   .<hash>\done.txt    "elapsed <seconds>", then one "<chunk> <frames> <bytes>"
-#                       line per finished chunk. This is the entire resume
-#                       state: LQTC encodes every chunk with no line here.
-#   .<hash>\chunks.json one JSON object per line recording the quality target
-#                       search for a chunk (its probes and the CRF it settled
-#                       on), appended as chunks finish. It is only read again
-#                       to build the summary log next to the input, so it does
-#                       not steer the encode - but a chunk being re-encoded
-#                       still has its line dropped, or the summary would
-#                       describe the encode that was replaced.
-#   .<hash>\encode\     0000.obu, 0001.obu, ... every finished chunk
-#   .<hash>\split\      the quality target search's probe encodes
-#   <name>_scd.txt      the scene list: one start frame per line. A scene runs
-#                       to the next line's frame, and the last one to the end
-#                       of the video. Anything after the frame number is passed
-#                       to the encoder for that scene alone, on top of the
-#                       global -p parameters - so this file is also where LQTC's
-#                       zones live, and writing them is all a zone has to do.
-#
-# The folder is named after a hash of the input path and created next to the
-# input, so LQTC only finds it again while it sits in video-input.
-# lqtc-dispatch.py moves it, and the scene file, to temp\ when the encode is
-# over; AfterZone moves both back for the re-run and returns them afterwards.
-
-# Options that take a value. Anything else that does not start with '-' is a
-# positional (input first, then output), matching parse_args_loop() in main.rs.
-_LQTC_VALUE_FLAGS = {
-    "-e", "--encoder", "-w", "--worker", "-s", "--sc", "-p", "--param",
-    "-b", "--buff", "-r", "--range", "-a", "--audio", "-t", "--tq",
-    "-m", "--mode", "-f", "--qp", "-v", "--vship", "-d", "--display",
-    "-P", "--alt-param",
-}
-
-
-def parse_lqtc_cmd_line(text):
-    """Split cmd.txt back into argv the way LQTC itself does.
-
-    Deliberately a copy of parse_quoted_args() in main.rs, quirks included: a
-    quote anywhere toggles quoting and is dropped, so the -p "..." block comes
-    back as one argument.
-    """
-    args = []
-    current = ""
-    in_quotes = False
-    for char in text:
-        if char == '"':
-            in_quotes = not in_quotes
-        elif char == " " and not in_quotes:
-            if current:
-                args.append(current)
-                current = ""
-        elif char in "\r\n" and not in_quotes:
-            if current:
-                args.append(current)
-                current = ""
-        else:
-            current += char
-    if current:
-        args.append(current)
-    return args
-
-
-def read_lqtc_cmd(hash_dir):
-    """The argv recorded in cmd.txt, or [] when it cannot be read."""
-    try:
-        with open(os.path.join(hash_dir, "cmd.txt"), "r", encoding="utf-8",
-                  errors="replace") as handle:
-            return parse_lqtc_cmd_line(handle.read().strip())
-    except OSError:
-        return []
-
-
-def lqtc_cmd_positionals(argv):
-    """(input, output) as LQTC would read them from `argv`."""
-    positional = []
-    index = 1                       # argv[0] is the executable
-    while index < len(argv):
-        arg = argv[index]
-        if arg in _LQTC_VALUE_FLAGS:
-            index += 2
-            continue
-        if not arg.startswith("-"):
-            positional.append(arg)
-        index += 1
-    while len(positional) < 2:
-        positional.append("")
-    return positional[0], positional[1]
-
-
-def lqtc_cmd_option(argv, *names):
-    """The value of the first of `names` present in `argv`, or None."""
-    for index in range(1, len(argv) - 1):
-        if argv[index] in names:
-            return argv[index + 1]
-    return None
-
-
-def lqtc_cmd_has_flag(argv, *names):
-    return any(arg in names for arg in argv[1:])
-
-
-def write_lqtc_cmd(hash_dir, argv):
-    """Write cmd.txt back in the form LQTC wrote it.
-
-    save_args() in main.rs quotes any argument containing a space and joins the
-    rest with single spaces, which is exactly what its reader expects.
-    """
-    quoted = [f'"{arg}"' if " " in arg else arg for arg in argv]
-    make_writable(os.path.join(hash_dir, "cmd.txt"))
-    with open(os.path.join(hash_dir, "cmd.txt"), "w", encoding="utf-8",
-              newline="") as handle:
-        handle.write(" ".join(quoted))
-
-
-def lqtc_target_uses_cvvdp(argv):
-    """True when this encode's quality target selects the CVVDP metric.
-
-    LQTC picks the metric from the number, not from a flag: below 8 is
-    Butteraugli, 8 to 10 is CVVDP, above 10 is SSIMULACRA2. Only CVVDP reads
-    the display description file.
-    """
-    match = re.match(r"^\s*([0-9]*\.?[0-9]+)\s*-",
-                     lqtc_cmd_option(argv, "-t", "--tq") or "")
-    if not match:
-        return False
-    try:
-        return 8.0 < float(match.group(1)) <= 10.0
-    except ValueError:
-        return False
-
-
-def resolve_lqtc_display_file(value, work_dir, tools_dir, root_dir):
-    """Where the CVVDP display description named by -d actually is now.
-
-    Same search lqtc-dispatch.py does, for the same reason: the file lives in
-    tools\\LQTC so that cleanup.py cannot throw away edited viewing conditions.
-    None when it is nowhere to be found.
-    """
-    if not value:
-        return None
-    direct = value if os.path.isabs(value) else os.path.join(work_dir, value)
-    if os.path.exists(direct):
-        return os.path.abspath(direct)
-    name = re.split(r"[\\/]", value)[-1]
-    if not name:
-        return None
-    for candidate in (os.path.join(tools_dir, "LQTC", name),
-                      os.path.join(tools_dir, name),
-                      os.path.join(root_dir, name)):
-        if os.path.exists(candidate):
-            return os.path.abspath(candidate)
-    return None
-
-
-def lqtc_hash_dirs_in(directory):
-    """Every LQTC working folder sitting directly inside `directory`.
-
-    cmd.txt is what makes a folder LQTC's rather than av1an's, and done.txt is
-    what makes it worth anything to AfterZone: with no finished chunks there is
-    nothing to reuse and the encode would simply start over.
-    """
-    found = []
-    try:
-        entries = sorted(os.scandir(directory), key=lambda e: e.name)
-    except OSError:
-        return found
-    for entry in entries:
-        if not entry.is_dir():
-            continue
-        if (os.path.exists(os.path.join(entry.path, "cmd.txt"))
-                and os.path.exists(os.path.join(entry.path, "done.txt"))
-                and os.path.isdir(os.path.join(entry.path, "encode"))):
-            found.append(entry.path)
-    return found
-
-
-def lqtc_dir_input_name(hash_dir):
-    """The input file name recorded in this folder's cmd.txt, lowercased."""
-    source, _output = lqtc_cmd_positionals(read_lqtc_cmd(hash_dir))
-    return os.path.basename(source).lower() if source else ""
-
-
-def read_lqtc_scenes(path):
-    """[(start_frame, params_text)] from a scene file, in frame order.
-
-    Mirrors load_scenes() in chunk.rs: the frame number is the first
-    whitespace-separated token and everything after it is that scene's own
-    encoder parameters.
-    """
-    scenes = []
-    try:
-        with open(path, "r", encoding="utf-8", errors="replace") as handle:
-            text = handle.read()
-    except OSError:
-        return None
-    for raw in text.splitlines():
-        line = raw.strip()
-        if not line:
-            continue
-        parts = line.split(None, 1)
-        try:
-            start = int(parts[0])
-        except ValueError:
-            continue
-        scenes.append((start, parts[1].strip() if len(parts) > 1 else ""))
-    scenes.sort(key=lambda item: item[0])
-    return scenes
-
-
-def write_lqtc_scenes(path, scenes):
-    """Write [(start_frame, params_text)] back out as a scene file.
-
-    No comments and no header: LQTC skips a line whose first token is not a
-    number, but a stray comment would still be silently dropped from the scene
-    list rather than ignored, and losing a scene boundary is not worth the
-    convenience.
-    """
-    lines = []
-    for start, params in scenes:
-        params = (params or "").strip()
-        lines.append(f"{start} {params}".strip())
-    make_writable(path)
-    with open(path, "w", encoding="utf-8", newline="\n") as handle:
-        handle.write("\n".join(lines) + "\n")
-        handle.flush()
-        os.fsync(handle.fileno())
-
-
-def normalized_lqtc_scenes(scenes):
-    """[(start, params)] in the exact form read_lqtc_scenes gives them back."""
-    return [(int(start), (params or "").strip()) for start, params in scenes]
-
-
-def lqtc_scene_file_for(job, argv):
-    """The scene file LQTC will actually open for `argv`.
-
-    -s wins when it is there; otherwise LQTC derives <input folder>\\<name>_scd.txt
-    and AfterZone runs it with the input folder as its cwd. This is deliberately
-    read off the command rather than off `state`, because the command is what
-    the encoder acts on.
-    """
-    recorded = lqtc_cmd_option(argv, "-s", "--sc")
-    if recorded:
-        return recorded if os.path.isabs(recorded) \
-            else os.path.join(job.work_dir, recorded)
-    return job.scene_path_in(job.work_dir)
-
-
-def verify_lqtc_scenes(path, scenes, context):
-    """Read a scene file back and confirm it says what it was asked to say.
-
-    For an LQTC encode the scene file is the entire zone mechanism: nothing else
-    AfterZone writes carries a single encoder parameter. That makes losing it the
-    one failure that cannot be noticed while it is happening -- a scene list that
-    kept its frame numbers and lost its parameters still resumes cleanly, still
-    re-encodes every chunk the plan freed, and reproduces the encode that was
-    already there chunk for chunk. The run looks perfect and the finished file
-    comes out the same size.
-
-    So it is checked rather than assumed, both right after it is written and
-    again against the command LQTC is about to be launched with. Returns the
-    number of scenes carrying parameters.
-    """
-    expected = normalized_lqtc_scenes(scenes)
-    on_disk = read_lqtc_scenes(path)
-    if on_disk is None:
-        die(f"The LQTC scene file could not be read back after writing it "
-            f"({context}):\n"
-            f"            {path}\n"
-            f"            That file is the only place the zones exist, so the "
-            f"encode is not\n"
-            f"            started. Nothing has been encoded yet.")
-    if on_disk != expected:
-        wanted = len([1 for _start, params in expected if params])
-        found = len([1 for _start, params in on_disk if params])
-        die(f"The LQTC scene file does not hold the zones ({context}):\n"
-            f"            {path}\n"
-            f"            Expected {len(expected)} scene(s), {wanted} carrying "
-            f"zone parameters;\n"
-            f"            it has {len(on_disk)} scene(s), {found} carrying "
-            f"parameters.\n"
-            f"            The zones reach LQTC through this file and nothing "
-            f"else, so running\n"
-            f"            the encode now would re-encode those chunks to exactly "
-            f"what they\n"
-            f"            already are. Nothing is started. The original scene "
-            f"file, done.txt\n"
-            f"            and the replaced chunks are in the afterzone-backup "
-            f"folder.")
-    return len([1 for _start, params in expected if params])
-
-
-def mirror_lqtc_scenes(path, scenes, rest_dir, job):
-    """Keep temp\\<name>_scd.txt holding the scene list that is being encoded.
-
-    The scene file lives in video-input only while the encode runs; temp\\ is
-    where it rests, and where anyone looking for it (including the next
-    AfterZone run) reads it. Writing it there as soon as the zones are applied
-    means the zoned scene list is visible immediately instead of only after the
-    encode finishes -- and it survives an interrupted run.
-    """
-    if not rest_dir or not os.path.isdir(rest_dir):
-        return None
-    parked = job.scene_path_in(rest_dir)
-    if os.path.abspath(parked) == os.path.abspath(path):
-        return None
-    try:
-        write_lqtc_scenes(parked, scenes)
-    except OSError as exc:
-        print(f"{YELLOW}[AfterZone] Could not update {parked}: {exc}{RESET}")
-        return None
-    return parked
-
-
-def read_lqtc_done(path):
-    """(elapsed_seconds, {chunk index: {"frames": n, "size_bytes": n}})."""
-    elapsed = 0
-    done = {}
-    try:
-        with open(path, "r", encoding="utf-8", errors="replace") as handle:
-            text = handle.read()
-    except OSError:
-        return elapsed, done
-    for raw in text.splitlines():
-        line = raw.strip()
-        if line.startswith("elapsed "):
-            try:
-                elapsed = int(line.split(None, 1)[1])
-            except (IndexError, ValueError):
-                elapsed = 0
-            continue
-        parts = line.split()
-        if len(parts) != 3:
-            continue
-        try:
-            index, frames, size = (int(parts[0]), int(parts[1]), int(parts[2]))
-        except ValueError:
-            continue
-        done[index] = {"frames": frames, "size_bytes": size}
-    return elapsed, done
-
-
-def write_lqtc_done(path, elapsed, done):
-    """Write done.txt in exactly the shape get_resume() expects."""
-    lines = [f"elapsed {int(elapsed)}"]
-    for index in sorted(done):
-        entry = done[index]
-        lines.append(f"{index} {int(entry['frames'])} {int(entry['size_bytes'])}")
-    make_writable(path)
-    with open(path, "w", encoding="utf-8", newline="\n") as handle:
-        handle.write("\n".join(lines) + "\n")
-
-
-_LQTC_LOG_ID_RE = re.compile(r'^(\{"id":)(\d+)(,)')
-
-
-def read_lqtc_chunk_log(path):
-    """{chunk index: record} from the JSON-lines chunks.json.
-
-    The line it was read from is kept alongside the values under "__line",
-    because that text is what has to be written back: parse_chunks() in
-    lqtc-build\\src\\atofu reads this file by counting numbers per line and
-    parsing each one at a fixed number of decimals (two for a CRF, four for a
-    score), so a line that has been through a JSON encoder and come back as
-    "25.0" instead of "25.00" is read as a different number.
-
-    A chunk that was encoded more than once has more than one line; the last
-    one is the one that produced the .obu currently in encode\\.
-    """
-    entries = {}
-    try:
-        with open(path, "r", encoding="utf-8", errors="replace") as handle:
-            text = handle.read()
-    except OSError:
-        return entries
-    for raw in text.splitlines():
-        line = raw.strip()
-        if not line:
-            continue
-        try:
-            record = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(record, dict) and isinstance(record.get("id"), int):
-            record["__line"] = line
-            entries[record["id"]] = record
-    return entries
-
-
-def write_lqtc_chunk_log(path, entries):
-    """Write {index: record} back out as JSON lines, in index order.
-
-    Each line is the original text with only its id rewritten, so the number
-    formatting LQTC's own parser depends on survives being renumbered.
-    """
-    make_writable(path)
-    with open(path, "w", encoding="utf-8", newline="\n") as handle:
-        for index in sorted(entries):
-            record = entries[index]
-            line = record.get("__line") or ""
-            renumbered, count = _LQTC_LOG_ID_RE.subn(rf'\g<1>{index}\g<3>', line)
-            if count:
-                handle.write(renumbered + "\n")
-                continue
-            # Nothing recognizable to patch. Dropping the line loses only a log
-            # entry, where writing a reformatted one would corrupt the parse of
-            # every line after it.
-            print(f"{YELLOW}[AfterZone] Dropped an unrecognized chunks.json line "
-                  f"for chunk {index}.{RESET}")
 
 
 def probe_stream_value(ffprobe, path, entry):
@@ -1579,7 +1076,7 @@ def probe_stream_value(ffprobe, path, entry):
 
 
 def probe_frame_rate(ffprobe, path, default=24.0):
-    """Frames per second of a file's video track. LQTC records none anywhere."""
+    """Frames per second of a file's video track."""
     for entry in ("r_frame_rate", "avg_frame_rate"):
         value = probe_stream_value(ffprobe, path, entry)
         if not value or value in ("0/0", "N/A"):
@@ -1597,107 +1094,11 @@ def probe_frame_rate(ffprobe, path, default=24.0):
     return default
 
 
-def probe_frame_count(ffprobe, path):
-    """Frame count of a file's video track, or 0 when it cannot be read.
-
-    nb_frames is usually absent from an mkv, so counting packets is the
-    fallback. That reads the whole file, but it does not decode it, and it only
-    runs for an encode whose last chunk never finished.
-    """
-    value = probe_stream_value(ffprobe, path, "nb_frames")
-    try:
-        count = int(value)
-    except (TypeError, ValueError):
-        count = 0
-    if count > 0:
-        return count
-
-    if not path or not os.path.exists(path) or not os.path.exists(ffprobe):
-        return 0
-    try:
-        result = subprocess.run(
-            [ffprobe, "-v", "error", "-select_streams", "v:0", "-count_packets",
-             "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0", path],
-            capture_output=True, text=True, encoding="utf-8", errors="replace")
-    except OSError:
-        return 0
-    try:
-        count = int((result.stdout or "").strip().splitlines()[0])
-    except (IndexError, ValueError):
-        return 0
-    return count if count > 0 else 0
-
-
-def lqtc_total_frames(scenes, done, chunk_log, ffprobe, fallback_paths):
-    """Total frames of the encode, from whatever recorded it.
-
-    Every scene but the last is bounded by the next scene's start frame; only
-    the last one needs a length from somewhere, and both done.txt and
-    chunks.json record it for a chunk that finished. Probing a file is the
-    fallback for an encode that was interrupted before its final chunk.
-    """
-    if not scenes:
-        return 0
-    last = len(scenes) - 1
-    frames = (done.get(last) or {}).get("frames") \
-        or (chunk_log.get(last) or {}).get("f")
-    if frames:
-        return scenes[-1][0] + int(frames)
-    print(f"{YELLOW}[AfterZone] The last chunk never finished, so its length is "
-          f"not recorded anywhere.{RESET}")
-    print(f"{YELLOW}            Measuring the video to find where it ends.{RESET}")
-    for path in fallback_paths:
-        count = probe_frame_count(ffprobe, path)
-        if count:
-            return count
-    print(f"{YELLOW}[AfterZone] That did not work either, so the last scene is "
-          f"treated as one frame{RESET}")
-    print(f"{YELLOW}            long. Zones inside it, and the total the plan "
-          f"reports, will be wrong.{RESET}")
-    return scenes[-1][0] + 1
-
-
-def build_lqtc_chunks(scenes, total_frames, global_params, fps, chunk_log):
-    """LQTC's scene list as the chunk dicts the rest of AfterZone works with.
-
-    Everything downstream - the plan, the scene map, the zones file - is written
-    against av1an's chunk shape, so the two encoders are normalised here instead
-    of being special-cased in a dozen places.
-
-    "video_params" is the encode's global parameters, because that is what every
-    scene was encoded with; the CRF is not in there since the quality target
-    search picked one per scene. That CRF is carried separately as "zone_seed",
-    which is what a generated zones file starts each line from.
-    """
-    chunks = []
-    for index, (start, _params) in enumerate(scenes):
-        end = scenes[index + 1][0] if index + 1 < len(scenes) else total_frames
-        record = chunk_log.get(index) or {}
-        crf = record.get("fc")
-        seed = list(global_params)
-        if isinstance(crf, (int, float)):
-            seed = merge_params(seed, ["--crf", f"{crf:.2f}"])
-        chunks.append({
-            "index": index,
-            "start_frame": start,
-            "end_frame": max(end, start + 1),
-            "video_params": list(global_params),
-            "zone_seed": seed,
-            "frame_rate": fps,
-            "output_ext": LQTC_CHUNK_EXT,
-            "passes": 1,
-            "encoder": "svt_av1",
-            "lqtc": True,
-            "lqtc_crf": crf,
-        })
-    return chunks
-
-
 # ---------------------------------------------------------------------------
 # Condor working folders
 # ---------------------------------------------------------------------------
 
-# Condor (tools\av1an\condor.exe, source in the andean-condor / california-condor
+# Condor (now av1an 1.0, tools\av1an\av1an.exe, source in the andean-condor / california-condor
 # crates) is a fork of av1an, but its state lives in one JSON file:
 #
 #   condor.json     {"condor": {"scenes": [...], "encoder": {...},
@@ -1710,7 +1111,7 @@ def build_lqtc_chunks(scenes, total_frames, global_params, fps, chunk_log):
 #                   one finished chunk per scene, numbered by array position.
 #
 # condor-dispatch.py names these temp\<stem>-condor.json and temp\<stem>-condor,
-# so unlike av1an and LQTC there is no hash folder to identify by content.
+# so unlike av1an there is no hash folder to identify by content.
 
 
 def condor_encoder_key(encoder):
@@ -1862,9 +1263,9 @@ def condor_scene_bytes(scene):
 def blank_condor_sequence_data():
     """A sequence_data record for a scene that has never been encoded.
 
-    None is not allowed for scene_detection, parallel_encoder or target_quality:
+    None is not allowed for anything here except the two noise records:
     condor's config loader rejects the whole file with "Failed to load config
-    file" if any of the three is null, so they are written empty but present.
+    file" if any of the others is null, so they are written empty but present.
     """
     now = time.time()
     return {
@@ -1880,6 +1281,11 @@ def blank_condor_sequence_data():
         "parallel_encoder": {"started_on": None, "completed_on": None,
                              "bytes": None},
         "target_quality": {"passes": []},
+        "quality_check": {
+            "quality": {"provenance": None, "backend": None, "quantizer": 0.0,
+                        "scores": [], "bitrate": 0.0,
+                        "started_on": 0, "completed_on": 0},
+        },
     }
 
 
@@ -1990,12 +1396,12 @@ def condor_config_matches(config_path, source):
 def build_condor_chunks(scenes, fps, encoder_name):
     """Condor's scene list as the chunk dicts the rest of AfterZone works with.
 
-    Same normalisation as build_lqtc_chunks: the plan, the scene map and the
-    zones file are all written against av1an's chunk shape.
+    The plan, the scene map and the zones file are all written against av1an's
+    chunk shape, so Condor's scenes are normalised to it here.
 
     "video_params" is the scene's own parameters including the quantizer Target
-    Quality chose, because unlike LQTC every condor scene carries a complete
-    encoder block. That is also why "zone_seed" is the same list: a generated
+    Quality chose, because every condor scene carries a complete encoder
+    block. That is also why "zone_seed" is the same list: a generated
     zones file starts each line from the settings that scene really used.
     """
     chunks = []
@@ -2024,7 +1430,7 @@ def build_condor_chunks(scenes, fps, encoder_name):
 def discover_jobs(video_input_dir, temp_dir):
     """Pair every input video with the encoder working folder that produced it.
 
-    Four shapes are recognized:
+    These shapes are recognized:
 
         temp\\<name>\\.<hash>    av1an, Auto-Boost .bat, after dispatch.py
                                 moved it
@@ -2033,14 +1439,11 @@ def discover_jobs(video_input_dir, temp_dir):
         video-input\\.<hash>     av1an-only .bat, which never has its folder
                                 moved because av1an-dispatch.py runs av1an in
                                 video-input itself
-        temp\\.<hash>            LQTC, after lqtc-dispatch.py moved it out of
-        video-input\\.<hash>     video-input, or still there because the run was
-                                interrupted
+        temp\\<name>-condor.json Condor, addressed by its config file
 
     A loose folder in video-input is named after a hash, so it says nothing
-    about which video it belongs to: an av1an one is matched by the .vpy path
-    recorded in its chunks.json, an LQTC one by the input file named in its
-    cmd.txt.
+    about which video it belongs to, so it is matched by the .vpy path
+    recorded in its chunks.json.
 
     If a stem somehow has folders in more than one place, the one whose done
     file was written last wins: that is the encode the mkv in video-output came
@@ -2053,7 +1456,6 @@ def discover_jobs(video_input_dir, temp_dir):
         sources.extend(sorted(glob.glob(os.path.join(video_input_dir, f"*{ext}"))))
 
     loose = hash_dirs_in(video_input_dir)     # av1an-only .bat files land here
-    lqtc_dirs = lqtc_hash_dirs_in(temp_dir) + lqtc_hash_dirs_in(video_input_dir)
     condor_configs = (condor_configs_in(temp_dir)
                       + condor_configs_in(video_input_dir))
     claimed = set()
@@ -2063,12 +1465,11 @@ def discover_jobs(video_input_dir, temp_dir):
         if kind == "condor":
             # Condor has no done file; the config is rewritten as scenes finish.
             try:
-                return os.path.getmtime(candidate[4])
+                return os.path.getmtime(candidate[3])
             except (OSError, IndexError, TypeError):
                 return 0.0
-        name = "done.txt" if kind == "lqtc" else "done.json"
         try:
-            return os.path.getmtime(os.path.join(hash_dir, name))
+            return os.path.getmtime(os.path.join(hash_dir, "done.json"))
         except OSError:
             return 0.0
 
@@ -2081,26 +1482,20 @@ def discover_jobs(video_input_dir, temp_dir):
                 continue
             hash_dir = find_hash_dir(work_dir)
             if hash_dir:
-                candidates.append((work_dir, hash_dir, "av1an", None, None))
+                candidates.append((work_dir, hash_dir, "av1an", None))
         for hash_dir in loose:
             if hash_dir_matches(hash_dir, stem):
-                candidates.append((video_input_dir, hash_dir, "av1an", None, None))
+                candidates.append((video_input_dir, hash_dir, "av1an", None))
 
         # A loose folder whose chunks.json could not be read identifies nothing,
         # so fall back to it only when there is exactly one of each and no
         # other candidate: then there is nothing it could be confused with.
         if not candidates and len(sources) == 1 and len(loose) == 1:
-            candidates.append((video_input_dir, loose[0], "av1an", None, None))
-
-        # LQTC always runs in video-input, so that is the cwd to re-run it in
-        # whichever folder its working directory is parked in right now.
-        for hash_dir in lqtc_dirs:
-            if lqtc_dir_input_name(hash_dir) == os.path.basename(source).lower():
-                candidates.append((video_input_dir, hash_dir, "lqtc", temp_dir, None))
+            candidates.append((video_input_dir, loose[0], "av1an", None))
 
         # Condor is addressed by its config file rather than by a hash folder,
         # and every path inside that config is absolute, so it can be re-run
-        # from anywhere. video-input keeps it consistent with the other two.
+        # from anywhere. video-input keeps it consistent with av1an.
         for config_path in condor_configs:
             if condor_config_matches(config_path, source):
                 try:
@@ -2109,7 +1504,7 @@ def discover_jobs(video_input_dir, temp_dir):
                     continue
                 candidates.append((video_input_dir,
                                    condor_temp_dir(config, config_path),
-                                   "condor", None, config_path))
+                                   "condor", config_path))
 
         if not candidates:
             continue
@@ -2119,20 +1514,19 @@ def discover_jobs(video_input_dir, temp_dir):
                   f"folders; using the most recently written one, "
                   f"{candidates[0][1]}{RESET}")
 
-        work_dir, hash_dir, kind, rest_dir, config_path = candidates[0]
+        work_dir, hash_dir, kind, config_path = candidates[0]
         claimed.add(hash_dir)
         if config_path:
             claimed.add(config_path)
-        done_name = "done.txt" if kind == "lqtc" else "done.json"
         # Condor keeps both roles in the one config file.
         chunks_path = config_path if kind == "condor" \
             else os.path.join(hash_dir, "chunks.json")
         done_path = config_path if kind == "condor" \
-            else os.path.join(hash_dir, done_name)
+            else os.path.join(hash_dir, "done.json")
         jobs.append(Job(source, work_dir, hash_dir, chunks_path, done_path,
-                        kind=kind, rest_dir=rest_dir, config_path=config_path))
+                        kind=kind, config_path=config_path))
 
-    orphans = [hash_dir for hash_dir in loose + lqtc_dirs + condor_configs
+    orphans = [hash_dir for hash_dir in loose + condor_configs
                if hash_dir not in claimed]
     return jobs, sources, orphans
 
@@ -2600,23 +1994,6 @@ def write_zones_file(zones_path, spans, chunks, job, encoded, fps, reference,
             "# split chunk is re-encoded too (with its original parameters), because the",
             "# encoded chunk cannot be cut in half.",
         ]
-    if job.is_lqtc:
-        # The seed on each line is the global parameters plus the CRF the
-        # quality target search picked for that scene, so running the file
-        # unedited reproduces the encode. Saying so is the only way the --crf
-        # on those lines is not read as something AfterZone invented.
-        range_note += [
-            "#",
-            "# This was an LQTC encode, so each line below is the encode's own",
-            "# parameters plus the --crf its quality target search settled on for",
-            "# that scene. Raise the --crf to spend fewer bits there, lower it to",
-            "# spend more. Delete the --crf instead and the search runs again for",
-            "# that scene with whatever else the line says.",
-            "#",
-            "# LQTC applies a scene's parameters on top of the encode's global",
-            "# ones, so a line only has to name what it changes. The 'reset'",
-            "# keyword has nothing to act on there and is ignored.",
-        ]
     lines = [
         f"# AfterZone auto-generated zones for {os.path.basename(job.source)}",
         f"# Measured from: {os.path.basename(encoded)}",
@@ -2630,8 +2007,12 @@ def write_zones_file(zones_path, spans, chunks, job, encoded, fps, reference,
         "# Each line currently repeats the settings the range was already encoded",
         "# with, so running as-is would re-encode it to the same thing. Change the",
         "# values you want different, e.g. raise --crf to spend fewer bits here or",
-        "# lower it to spend more. You only need to list the flags you are changing;",
-        "# anything you leave out keeps its original value.",
+        *(["# lower it to spend more. You only need to list the flags you are changing;",
+           "# anything you leave out keeps its original value."]
+          if job.is_condor else
+          ["# lower it to spend more. Each line is passed to av1an as the COMPLETE",
+           "# set of settings for its frames: keep every flag on it, because a flag",
+           "# you delete is not carried over from the original encode."]),
         "#",
         "# Delete any line you do not want re-encoded.",
         "",
@@ -2641,8 +2022,7 @@ def write_zones_file(zones_path, spans, chunks, job, encoded, fps, reference,
         for chunk in chunks:
             if chunk["start_frame"] <= start < chunk["end_frame"]:
                 # zone_seed is what the line should start from when it differs
-                # from the raw parameters, which is the LQTC case: its scenes
-                # each got their own CRF from the quality target search.
+                # from the raw parameters.
                 base = [str(token) for token in
                         (chunk.get("zone_seed") or chunk.get("video_params") or [])]
                 break
@@ -2794,9 +2174,8 @@ def boost_zone_params(tokens, step=ZONE_BOOST_CRF_STEP,
     """Raise a zone line's quantizer by `step` and set `extra` on it.
 
     Returns (new_tokens, note), where note describes the quantizer change for
-    the console and is None when the line carries no quantizer to raise (an
-    LQTC line whose --crf was deleted on purpose, so the quality target search
-    runs again -- `extra` is still applied there).
+    the console and is None when the line carries no quantizer to raise
+    (`extra` is still applied there).
     """
     parsed = parse_params(tokens)
     note = None
@@ -2915,8 +2294,8 @@ def apply_zone_boost(zones_path, step=ZONE_BOOST_CRF_STEP,
     for note in notes:
         print(f"  {note}")
     if unbumped and step:
-        # Only reachable per line, not per file: an LQTC line whose --crf was
-        # deleted on purpose still gets everything else the boost writes.
+        # Only reachable per line, not per file: a line whose --crf was deleted
+        # still gets everything else the boost writes.
         print(f"{YELLOW}  {unbumped} line(s) had no CRF to raise, so "
               + (f"only {' '.join(extra)} was added to them."
                  if extra else "they were left as they were.") + RESET)
@@ -3075,8 +2454,11 @@ class BatchZoneSettings:
     """
 
     def __init__(self, generate_missing=True, factor=BITRATE_ZONE_THRESHOLD,
-                 boost=None, kbps=None):
+                 boost=None, kbps=None, replacing=False):
         self.generate_missing = generate_missing
+        # 'Start over': every file's existing zones file is being replaced, so
+        # describe() talks about those rather than files that have none.
+        self.replacing = replacing
         self.factor = factor
         self.boost = boost              # (crf step, extra params), or None
         # An absolute bitrate instead of a percentage: every scene averaging
@@ -3089,15 +2471,17 @@ class BatchZoneSettings:
     def describe(self):
         """The settings as lines to print back for confirmation."""
         lines = []
+        which = ("Every file" if self.replacing
+                 else "Files with no zones file")
         if self.generate_missing:
             if self.kbps:
-                lines.append(f"Files with no zones file: zone every scene "
+                lines.append(f"{which}: zone every scene "
                              f"averaging {self.kbps:,.0f} kbps or more.")
                 lines.append(f"  If a file has no such scene, "
                              f"{self.factor * 100:.0f}% of its own typical bitrate "
                              f"is used instead.")
             else:
-                lines.append(f"Files with no zones file: generate one at "
+                lines.append(f"{which}: generate a new zones file at "
                              f"{self.factor * 100:.0f}% of that file's typical "
                              f"bitrate.")
             lines.append("Every generated line gets: "
@@ -3105,12 +2489,16 @@ class BatchZoneSettings:
                             else "nothing, left as a no-op for you to edit."))
         else:
             lines.append("Files with no zones file: skipped.")
-        lines.append("Files that already have a zones file: planned and offered "
-                     "for encoding, as usual.")
+        if self.replacing:
+            lines.append("Their current zone lines are overwritten. Nothing is "
+                         "re-encoded.")
+        else:
+            lines.append("Files that already have a zones file: planned and "
+                         "offered for encoding, as usual.")
         return lines
 
 
-def ask_batch_zone_settings(ready):
+def ask_batch_zone_settings(ready, replacing=False):
     """Offer one set of zone answers for every file. None means 'ask per file'.
 
     `ready` is every job that has no zones file yet and a finished encode to
@@ -3118,17 +2506,28 @@ def ask_batch_zone_settings(ready):
     they go straight to their plan and the prompt that starts the encode, which
     is what AfterZone is for. With fewer than two of them there is nothing to
     share and this is never called.
+
+    With `replacing`, `ready` is instead every file whose zones file 'Start
+    over' is about to replace. Generating is then already decided, so the
+    question of whether to skip them is not asked.
     """
     hr()
-    print(f"{BOLD}{len(ready)} of these have no zones file yet{RESET}")
+    if replacing:
+        print(f"{BOLD}Starting over on all {len(ready)} files{RESET}")
+    else:
+        print(f"{BOLD}{len(ready)} of these have no zones file yet{RESET}")
     hr()
     for job in ready:
         print(f"  {os.path.basename(job.source)}")
     print()
-    print("AfterZone can write one for each of them from the bitrate of its own")
-    print("finished encode, and normally asks how per file: the threshold that")
-    print("picks the ranges, and the CRF / --tf-strength boost that goes onto")
-    print("them. You can answer that once for all of these instead.")
+    if replacing:
+        print("AfterZone writes a new zones file for each of them from the bitrate")
+        print("of its own finished encode, and normally asks how per file: the")
+    else:
+        print("AfterZone can write one for each of them from the bitrate of its own")
+        print("finished encode, and normally asks how per file: the")
+    print("threshold that picks the ranges, and the CRF / --tf-strength boost that")
+    print("goes onto them. You can answer that once for all of these instead.")
     print()
     print(f"  {BOLD}1{RESET} - Answer once, and use those settings for every zones "
           f"file")
@@ -3147,11 +2546,14 @@ def ask_batch_zone_settings(ready):
     print("before anything is re-encoded, on the next run once you have edited")
     print("them.")
     print()
-    print(f"  {BOLD}1{RESET} - Generate a zones file for each of these files")
-    print(f"  {BOLD}2{RESET} - Skip them, I will write the zones files myself")
-    print()
-    generate_missing = ask("Enter 1 or 2: ", {"1", "2"}) == "1"
-    print()
+    if replacing:
+        generate_missing = True
+    else:
+        print(f"  {BOLD}1{RESET} - Generate a zones file for each of these files")
+        print(f"  {BOLD}2{RESET} - Skip them, I will write the zones files myself")
+        print()
+        generate_missing = ask("Enter 1 or 2: ", {"1", "2"}) == "1"
+        print()
 
     factor = BITRATE_ZONE_THRESHOLD
     boost = None
@@ -3212,7 +2614,8 @@ def ask_batch_zone_settings(ready):
             boost = prompt_custom_boost_levels()
             print()
 
-    settings = BatchZoneSettings(generate_missing, factor, boost, kbps)
+    settings = BatchZoneSettings(generate_missing, factor, boost, kbps,
+                                 replacing=replacing)
     hr()
     print(f"{BOLD}These settings will be used for all {len(ready)} file(s){RESET}")
     for line in settings.describe():
@@ -3261,10 +2664,6 @@ def generate_zones_file(job, chunks, total_frames, fps, zones_path,
               f"of the video). Regions have to be longer than the")
         print("     smoothing window, so single-frame spikes do not become zones.")
     print("  5. Writes those regions out as zone lines for you to edit.")
-    if job.is_lqtc:
-        print("     Each line starts from this encode's own parameters plus the CRF")
-        print("     LQTC's quality target search picked for that scene, so it is a")
-        print("     no-op until you change something.")
     if settings is None:
         print("  You choose the percentage if the default does not suit the file.")
     else:
@@ -3708,11 +3107,6 @@ def retarget_source_cmd(cmd, start, end):
 
 def split_blocker(chunk):
     """Why this chunk cannot be split at an interior frame, or None if it can."""
-    # An LQTC chunk is a line in the scene file and nothing else: splitting it
-    # means inserting a start frame, so there is no command to retarget and
-    # nothing that can get in the way.
-    if chunk.get("lqtc"):
-        return None
     # A condor chunk is an entry in condor.json's scene array: splitting it
     # means inserting entries with new start/end frames. Condor derives every
     # chunk's frame range from those numbers when it encodes, so there is no
@@ -3727,6 +3121,11 @@ def split_blocker(chunk):
         if str(token).split("=", 1)[0] in ("--stats", "--fpf", "--pass"):
             return f"its parameters include {str(token).split('=', 1)[0]}, which is " \
                    f"per-chunk state the pieces would share"
+    # av1an_legacy.py (the Condor-based av1an 1.0+) writes no source_cmd when it
+    # reads the video file directly: the chunk's frames are start_frame and
+    # end_frame and nothing else, so there is no command to retarget.
+    if chunk.get("source_cmd") is None:
+        return None
     if retarget_source_cmd(chunk.get("source_cmd"), 0, 2) is None:
         return "its source_cmd has no frame range AfterZone recognizes"
     if chunk.get("proxy_cmd") is not None and \
@@ -3740,13 +3139,6 @@ def split_chunk(chunk, start, end):
     piece = copy.deepcopy(chunk)
     piece["start_frame"] = start
     piece["end_frame"] = end
-    if chunk.get("lqtc"):
-        # The CRF the quality target search settled on was measured over the
-        # whole original scene, so it does not describe this piece. Both the
-        # cached value and the seed a generated zones file would start from go.
-        piece["lqtc_crf"] = None
-        piece["zone_seed"] = list(chunk.get("video_params") or [])
-        return piece
     if chunk.get("condor"):
         # The quantizer Target Quality chose is kept, deliberately. It was
         # measured over the whole original scene rather than this piece, but it
@@ -3758,7 +3150,8 @@ def split_chunk(chunk, start, end):
         # never runs the Target Quality stage. Only a zone changes a piece's
         # parameters, and then only to what the zones file asked for.
         return piece
-    piece["source_cmd"] = retarget_source_cmd(chunk.get("source_cmd"), start, end)
+    if chunk.get("source_cmd") is not None:
+        piece["source_cmd"] = retarget_source_cmd(chunk.get("source_cmd"), start, end)
     if chunk.get("proxy_cmd") is not None:
         piece["proxy_cmd"] = retarget_source_cmd(chunk.get("proxy_cmd"), start, end)
     # A cached per-shot target-quality CQ was probed against the original frame
@@ -3844,8 +3237,12 @@ def cut_points(chunk, zones, min_segment):
     return kept
 
 
-def build_plan(chunks, zones, min_segment=MIN_SPLIT_SEGMENT):
+def build_plan(chunks, zones, min_segment=MIN_SPLIT_SEGMENT, replace=False):
     """Map zones onto chunks, splitting chunks at zone edges where possible.
+
+    With `replace` (av1an encodes) a zone line is the chunk's complete parameter
+    set and is passed to av1an exactly as written, as if every line carried
+    `reset`. Without it the line is merged onto the chunk's own parameters.
 
     `chunks` must be sorted by start_frame; the result is the complete new
     chunk list in the same order, renumbered from zero: both encoders concat by
@@ -3870,7 +3267,7 @@ def build_plan(chunks, zones, min_segment=MIN_SPLIT_SEGMENT):
             zone = covering_zone(zones, piece_start, piece_end)
             if zone is None:
                 params = base
-            elif zone.reset:
+            elif zone.reset or replace:
                 params = list(zone.params)
             else:
                 params = merge_params(base, zone.params)
@@ -3913,12 +3310,12 @@ def print_plan(job, plan, chunks, done_sizes, fps, total_frames):
     """The whole change, chunk by chunk, before anything is touched.
 
     `done_sizes` is {chunk index: encoded bytes} for the chunks that finished,
-    normalised from done.json or done.txt by the caller.
+    normalised from done.json by the caller.
     """
     hr()
     print(f"{BOLD}Plan for {os.path.basename(job.source)}{RESET}")
     hr()
-    print(f"{'LQTC' if job.is_lqtc else 'av1an'} folder: {job.hash_dir}")
+    print(f"{job.encoder_name} folder: {job.hash_dir}")
     print(f"Chunks total: {len(chunks)}   already encoded: {len(done_sizes)}")
     if plan.split_indices:
         print(f"Chunks split at a zone edge: {len(plan.split_indices)}   "
@@ -3931,29 +3328,17 @@ def print_plan(job, plan, chunks, done_sizes, fps, total_frames):
         print(f"{YELLOW}            The zone applies across its whole range "
               f"instead.{RESET}")
 
-    if job.is_lqtc:
+    probing = [entry for entry in plan.reencodes
+               if (entry.chunk.get("target_quality") or {}).get("target")
+               is not None]
+    if probing:
         print()
-        print(f"{BLUE}[AfterZone] This encode chose its CRF per scene with LQTC's "
-              f"quality target search.{RESET}")
-        print(f"{BLUE}            A zone that sets --crf overrides that search for "
-              f"the scenes it covers;{RESET}")
-        print(f"{BLUE}            the search still runs a probe or two whose result "
-              f"is then discarded. A{RESET}")
-        print(f"{BLUE}            zone that sets no --crf lets the search pick one "
-              f"again, with the zone's{RESET}")
-        print(f"{BLUE}            parameters applied to it.{RESET}")
-    else:
-        probing = [entry for entry in plan.reencodes
-                   if (entry.chunk.get("target_quality") or {}).get("target")
-                   is not None]
-        if probing:
-            print()
-            print(f"{YELLOW}[AfterZone] Target quality is on for {len(probing)} "
-                  f"chunk(s) being re-encoded. av1an probes{RESET}")
-            print(f"{YELLOW}            for its own CQ, which overrides a --crf set "
-                  f"by a zone. Split pieces are{RESET}")
-            print(f"{YELLOW}            re-probed, because the cached CQ belonged to "
-                  f"the whole original chunk.{RESET}")
+        print(f"{YELLOW}[AfterZone] Target quality is on for {len(probing)} "
+              f"chunk(s) being re-encoded. av1an probes{RESET}")
+        print(f"{YELLOW}            for its own CQ, which overrides a --crf set "
+              f"by a zone. Split pieces are{RESET}")
+        print(f"{YELLOW}            re-probed, because the cached CQ belonged to "
+              f"the whole original chunk.{RESET}")
     print()
     print(f"{'chunk':>6}  {'from':>11}  {'frames':>15}  {'timecode':>19}  "
           f"{'size':>10}  changes")
@@ -3981,8 +3366,6 @@ def print_plan(job, plan, chunks, done_sizes, fps, total_frames):
             else f"{old_name} {entry.piece[0]}/{entry.piece[1]}"
         if entry.zone is None:
             changes = f"{BLUE}unchanged, re-encoded because of the split{RESET}"
-        elif entry.zone.reset:
-            changes = "reset (params replaced)"
         else:
             changes = params_summary(entry.base, entry.params)
         timecode = (frames_to_timecode(start, fps) + " - "
@@ -4202,9 +3585,8 @@ def relocate_chunk_files(job, plan, backup_dir, stamp):
     down. Splitting only ever inserts chunks, so a chunk's new index is never
     lower than its old one, which makes descending order collision-free.
 
-    Shared by all three encoders: only the folder and file names differ (five
-    digits and .ivf in encode\\ for av1an, four and .obu for LQTC, five and .ivf
-    in scenes\\ for Condor), and job.chunk_dir/chunk_label know which.
+    Shared by both encoders: only the folder differs (encode\\ for av1an,
+    scenes\\ for Condor), and job.chunk_dir/chunk_label know which.
 
     For Condor this is the entire "mark for redo" step: it re-encodes a scene
     precisely because the chunk file is not there.
@@ -4391,6 +3773,16 @@ def apply_condor_plan(job, plan, state):
                 previous = (original.get("sequence_data") or {}).get("target_quality")
                 if previous:
                     scene["sequence_data"]["target_quality"] = copy.deepcopy(previous)
+        else:
+            # av1an 1.0 records which file a finished scene produced. After a
+            # split the kept files are renumbered, so the record has to follow.
+            finished = (scene.get("sequence_data") or {}).get("parallel_encoder") or {}
+            artifact = ((finished.get("provenance") or {}).get("context") or {}).get("artifact")
+            if isinstance(artifact, dict) and artifact.get("path"):
+                folder, old_name = ntpath.split(artifact["path"])
+                extension = ntpath.splitext(old_name)[1]
+                artifact["path"] = ntpath.join(
+                    folder, f"{len(new_scenes):0{AV1AN_INDEX_WIDTH}d}{extension}")
         new_scenes.append(scene)
 
     config["condor"]["scenes"] = new_scenes
@@ -4411,111 +3803,6 @@ def apply_condor_plan(job, plan, state):
     write_condor_config(job.config_path, config)
     print(f"[AfterZone] Rewrote {os.path.basename(job.config_path)} "
           f"({len(new_scenes)} scene(s), {len(plan.reencodes)} to encode).")
-    return backup_dir
-
-
-def apply_lqtc_plan(job, plan, state):
-    """Rewrite the scene file, done.txt and chunks.json for an LQTC encode.
-
-    The same three moves as the av1an path, in LQTC's own files:
-      * the scene file gets one line per planned chunk, carrying that chunk's
-        zone parameters - which is the whole zone mechanism
-      * done.txt loses the line of every chunk being re-encoded, which is what
-        makes LQTC encode it again, and keeps the rest at their new numbers
-      * chunks.json loses the quality target record of those chunks, so the
-        summary log written at the end of the run describes this encode rather
-        than the one it replaced
-    """
-    # The scene file is written last, because until it changes the encode is
-    # still recoverable by putting the backups back. That ordering only helps if
-    # the write can be relied on to happen, so it is proved here, before the
-    # first chunk moves: a failure now costs nothing, where the same failure
-    # after the state files are rewritten leaves an encode that resumes happily
-    # and reproduces itself chunk for chunk.
-    scene_path = state["scene_path"]
-    make_writable(scene_path)
-    try:
-        with open(scene_path, "a", encoding="utf-8"):
-            pass
-    except OSError as exc:
-        die(f"The LQTC scene file cannot be written to:\n"
-            f"            {scene_path}\n"
-            f"            {exc}\n"
-            f"            That file is the only place the zones can go, so "
-            f"nothing has been\n"
-            f"            changed and no chunk has been moved. Check that it is "
-            f"not open in\n"
-            f"            another program and not marked read-only, then run "
-            f"AfterZone again.")
-
-    backup_dir = os.path.join(job.hash_dir, "afterzone-backup")
-    os.makedirs(fs_path(backup_dir), exist_ok=True)
-
-    stamp = time.strftime("%Y%m%d-%H%M%S")
-    backup_state_files(job, backup_dir, stamp,
-                       ("done.txt", "chunks.json", "cmd.txt",
-                        state["scene_path"]))
-
-    relocate_chunk_files(job, plan, backup_dir, stamp)
-
-    # done.txt is the resume state: a chunk with no line here gets encoded.
-    # Carried chunks keep their recorded frame count and size, because their
-    # frame range is untouched - only their number moved.
-    old_done = state["done"]
-    new_done = {}
-    for entry in plan.carried:
-        record = old_done.get(entry.old_index)
-        if record:
-            new_done[entry.new_index] = record
-    write_lqtc_done(job.done_path, state["elapsed"], new_done)
-
-    old_log = state["chunk_log"]
-    new_log = {}
-    for entry in plan.carried:
-        record = old_log.get(entry.old_index)
-        if record:
-            new_log[entry.new_index] = record
-    if old_log or os.path.exists(job.chunks_path):
-        write_lqtc_chunk_log(job.chunks_path, new_log)
-
-    # Written last: while this file still describes the old chunk list, the
-    # encode is recoverable from the backups above by putting it back.
-    scenes = []
-    for entry in plan.entries:
-        zone = entry.zone
-        # LQTC applies a scene's parameters on top of the global ones itself,
-        # so the line carries the zone as written rather than the merged result
-        # AfterZone computed for the plan display.
-        params = " ".join(str(token) for token in zone.params) if zone else ""
-        scenes.append((entry.chunk["start_frame"], params))
-    write_lqtc_scenes(state["scene_path"], scenes)
-    zoned = verify_lqtc_scenes(state["scene_path"], scenes,
-                               "just after writing it")
-
-    # Kept for the launch-time check in run_lqtc, which reads the file LQTC's own
-    # command names rather than the one this function was pointed at.
-    state["planned_scenes"] = normalized_lqtc_scenes(scenes)
-
-    print(f"[AfterZone] Rewrote {os.path.basename(state['scene_path'])} "
-          f"({len(scenes)} scene(s), {zoned} carrying zone parameters), done.txt "
-          f"({len(new_done)} chunk(s) still done) and chunks.json.")
-    print(f"[AfterZone] Verified the zones are in the scene file LQTC reads:")
-    print(f"            {state['scene_path']}")
-    shown = 0
-    for start, params in state["planned_scenes"]:
-        if not params:
-            continue
-        print(f"              {start} {params}")
-        shown += 1
-        if shown >= 3:
-            break
-    if zoned > shown:
-        print(f"              ... and {zoned - shown} more zoned scene(s)")
-
-    mirrored = mirror_lqtc_scenes(state["scene_path"], scenes, job.rest_dir, job)
-    if mirrored:
-        print(f"[AfterZone] Copied the same scene list to "
-              f"{os.path.join('temp', os.path.basename(mirrored))}")
     return backup_dir
 
 
@@ -4637,24 +3924,69 @@ def find_vpy_file(job, temp_dir, video_input_dir):
     return None
 
 
+def direct_input_args(job):
+    """The input arguments of an encode that read the video file directly.
+
+    With no filter that needs VapourSynth, av1an-dispatch.py hands av1an the
+    source itself (plus a decoder and av1an --filters for the crop) and no .vpy
+    is ever written. av1an_legacy.py records that input, decoder and filter
+    list in legacy_init.json, and a resume must repeat them exactly: anything
+    else makes it start the whole encode over. None for a .vpy encode.
+    """
+    try:
+        with open(os.path.join(job.hash_dir, "legacy_init.json"), "r",
+                  encoding="utf-8") as handle:
+            init = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(init, dict):
+        return None
+    source = init.get("input") or ""
+    if not source or source.lower().endswith((".vpy", ".py")):
+        return None
+    # legacy_init.json stores the path case-folded; chunks.json has it as given.
+    try:
+        with open(os.path.join(job.hash_dir, "chunks.json"), "r",
+                  encoding="utf-8") as handle:
+            recorded = json.load(handle)[0]["input"]["Video"]["path"]
+        if os.path.normcase(recorded) == os.path.normcase(source):
+            source = recorded
+    except (OSError, ValueError, LookupError, TypeError):
+        pass
+    if not os.path.exists(source):
+        die(f"Source video not found: {source}\n"
+            f"            This encode read the video file directly, and av1an "
+            f"needs that same file.")
+    args = ["-i", source]
+    if init.get("decoder"):
+        args += ["-m", init["decoder"]]
+    for item in init.get("filters") or []:
+        args += ["--filters", item]
+    # av1an-mux.py takes the audio from the source, as in the first encode.
+    args += ["-a", "-an"]
+    return args
+
+
 def run_av1an(job, av1an_exe, temp_dir, video_input_dir, workers, video_params):
     """Re-run av1an with --resume in the original working folder."""
-    vpy_name = f"{job.stem}.vpy"
-    vpy_path = find_vpy_file(job, temp_dir, video_input_dir)
-    if vpy_path is None:
-        die(f"VapourSynth script not found: {os.path.join(job.work_dir, vpy_name)}\n"
-            f"            av1an needs the same input script it originally used.\n"
-            f"            Also looked in {temp_dir}")
-    repair_vpy_paths(vpy_path, video_input_dir)
+    input_args = direct_input_args(job)
+    if input_args is None:
+        vpy_name = f"{job.stem}.vpy"
+        vpy_path = find_vpy_file(job, temp_dir, video_input_dir)
+        if vpy_path is None:
+            die(f"VapourSynth script not found: {os.path.join(job.work_dir, vpy_name)}\n"
+                f"            av1an needs the same input script it originally used.\n"
+                f"            Also looked in {temp_dir}")
+        repair_vpy_paths(vpy_path, video_input_dir)
 
-    # av1an resolves -i against its cwd, which is job.work_dir. A script sitting
-    # in the working folder is passed by name, because chunks.json's source_cmd
-    # is relative in that case too; a script anywhere else is passed absolute,
-    # exactly as av1an-dispatch.py does for the av1an-only .bat files.
-    if os.path.dirname(os.path.abspath(vpy_path)) == os.path.abspath(job.work_dir):
-        input_arg = vpy_name
-    else:
-        input_arg = os.path.abspath(vpy_path)
+        # av1an resolves -i against its cwd, which is job.work_dir. A script sitting
+        # in the working folder is passed by name, because chunks.json's source_cmd
+        # is relative in that case too; a script anywhere else is passed absolute,
+        # exactly as av1an-dispatch.py does for the av1an-only .bat files.
+        if os.path.dirname(os.path.abspath(vpy_path)) == os.path.abspath(job.work_dir):
+            input_args = ["-i", vpy_name]
+        else:
+            input_args = ["-i", os.path.abspath(vpy_path)]
 
     av1_output = f"{job.stem}-av1.mkv"
     stale_output = os.path.join(job.work_dir, av1_output)
@@ -4662,8 +3994,8 @@ def run_av1an(job, av1an_exe, temp_dir, video_input_dir, workers, video_params):
         os.remove(stale_output)
 
     cmd = [
-        av1an_exe,
-        "-i", input_arg,
+        sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "av1an_legacy.py"),
+        *input_args,
         "-e", "svt-av1",
         "--no-defaults",
         "--temp", os.path.basename(job.hash_dir),      # the existing .<hash> folder
@@ -4719,310 +4051,12 @@ def run_av1an(job, av1an_exe, temp_dir, video_input_dir, workers, video_params):
     return stale_output
 
 
-def stage_lqtc_workdir(job, state):
-    """Put LQTC's working folder and scene file back next to the input.
-
-    LQTC names its working folder after a hash of the input path and only looks
-    for it next to the input, so an encode can only be continued while both sit
-    in video-input. lqtc-dispatch.py moves them to temp\\ once an encode is
-    finished, which is where AfterZone usually finds them.
-
-    Idempotent: an encode that was interrupted before the move already has them
-    in the right place.
-    """
-    moves = []
-    if os.path.dirname(os.path.abspath(job.hash_dir)) != os.path.abspath(job.work_dir):
-        moves.append((job.hash_dir,
-                      os.path.join(job.work_dir, os.path.basename(job.hash_dir)),
-                      "working folder"))
-    scene_target = job.scene_path_in(job.work_dir)
-    if os.path.abspath(state["scene_path"]) != os.path.abspath(scene_target):
-        moves.append((state["scene_path"], scene_target, "scene file"))
-
-    for source, destination, label in moves:
-        if os.path.exists(destination):
-            die(f"Cannot move the LQTC {label} into video-input: something is "
-                f"already there.\n"
-                f"            {destination}\n"
-                f"            Nothing has been changed. Move or delete it and "
-                f"run AfterZone again.")
-        shutil.move(source, destination)
-        print(f"[AfterZone] Moved the LQTC {label} to "
-              f"{os.path.join('video-input', os.path.basename(destination))}")
-
-    job.hash_dir = os.path.join(job.work_dir, os.path.basename(job.hash_dir))
-    job.chunks_path = os.path.join(job.hash_dir, "chunks.json")
-    job.done_path = os.path.join(job.hash_dir, "done.txt")
-    state["scene_path"] = scene_target
-    return job.hash_dir
-
-
-def restore_lqtc_workdir(job, scene_path):
-    """Park LQTC's working folder and scene file back in temp\\ when done.
-
-    Same tidy-up lqtc-dispatch.py does after an encode: video-input is left
-    holding nothing but the source, and what is left of the encode ends up
-    where cleanup.py can remove it.
-    """
-    if not job.rest_dir or not os.path.isdir(job.rest_dir):
-        return
-    parked = os.path.join(job.rest_dir, os.path.basename(job.hash_dir))
-    for source, destination, label in (
-            (job.hash_dir, parked, "working folder"),
-            (scene_path, job.scene_path_in(job.rest_dir), "scene file")):
-        if not os.path.exists(source) or \
-                os.path.abspath(source) == os.path.abspath(destination):
-            continue
-        if os.path.exists(destination):
-            if label != "scene file":
-                print(f"{YELLOW}[AfterZone] Left the LQTC {label} in video-input: "
-                      f"{destination} already exists.{RESET}")
-                continue
-            # The scene file is the exception, and skipping it here used to be
-            # the worst outcome available: what is in temp is the stale list this
-            # run started from, what is in video-input is the list the encode
-            # actually used, zones and all. Keeping the stale one would leave the
-            # zoned one stranded in video-input, hide the zones from the next
-            # AfterZone run, and make temp\<name>_scd.txt describe an encode that
-            # no longer exists. The stale copy is in afterzone-backup already, so
-            # it is replaced rather than kept.
-            make_writable(destination)
-            try:
-                os.replace(source, destination)
-            except OSError:
-                pass                       # different volume; fall through
-            else:
-                print(f"[AfterZone] Moved the LQTC scene file back to "
-                      f"{os.path.join('temp', os.path.basename(destination))}, "
-                      f"replacing the copy that was there")
-                continue
-            if not remove_file(destination):
-                print(f"{YELLOW}[AfterZone] Left the LQTC scene file in "
-                      f"video-input: could not replace {destination}{RESET}")
-                continue
-        try:
-            shutil.move(source, destination)
-        except OSError as exc:
-            print(f"{YELLOW}[AfterZone] Could not move the LQTC {label} back to "
-                  f"temp: {exc}{RESET}")
-            continue
-        print(f"[AfterZone] Moved the LQTC {label} back to "
-              f"{os.path.join('temp', os.path.basename(destination))}")
-    # Only follow the folder if it actually moved, so anything printed after
-    # this points at where the chunks really are.
-    if os.path.isdir(parked) and not os.path.isdir(job.hash_dir):
-        job.hash_dir = parked
-        job.chunks_path = os.path.join(job.hash_dir, "chunks.json")
-        job.done_path = os.path.join(job.hash_dir, "done.txt")
-
-
-def resolve_lqtc_exe(argv, tools_dir):
-    """The LQTC build to run, from the path cmd.txt recorded.
-
-    That path is absolute, so it is wrong as soon as the package is moved or
-    unzipped somewhere else. The file name still names the right build, and
-    every build lives in tools\\LQTC.
-    """
-    recorded = argv[0] if argv else ""
-    if recorded and os.path.exists(recorded):
-        return recorded
-    candidate = os.path.join(tools_dir, "LQTC", os.path.basename(recorded))
-    if os.path.basename(recorded) and os.path.exists(candidate):
-        print(f"[AfterZone] {recorded} is gone; using {candidate}")
-        return candidate
-    die(f"The LQTC build this encode used is not there any more:\n"
-        f"            {recorded or '(no command recorded)'}\n"
-        f"            It is named in {os.path.join('temp', '.<hash>', 'cmd.txt')} "
-        f"and has to be in tools\\LQTC.")
-
-
-def repair_lqtc_cmd(job, state, tools_dir):
-    """Fix paths in the recorded command that no longer resolve, in cmd.txt.
-
-    The fix has to go into the file. LQTC re-reads cmd.txt whenever its working
-    folder still lists finished chunks and then IGNORES the command line it was
-    given (get_saved_args() in main.rs), so correcting an argument here and
-    passing it would change nothing: the encode would still use the stale one
-    out of the file.
-
-    Two things go stale. A command that was typed by hand rather than written by
-    lqtc-dispatch.py can hold paths relative to whatever folder it was run in,
-    and AfterZone runs it in video-input; and an absolute path stops resolving
-    as soon as the package is moved or unzipped somewhere else.
-
-    Returns the argv to launch.
-    """
-    argv = list(state["argv"])
-    root_dir = os.path.dirname(tools_dir)
-    changes = []
-
-    exe = resolve_lqtc_exe(argv, tools_dir)
-    if exe != argv[0]:
-        changes.append(f"the encoder: {argv[0]} -> {exe}")
-        argv[0] = exe
-
-    if not lqtc_cmd_has_flag(argv, "-k", "--keep"):
-        # Without it LQTC deletes its working folder after muxing, which would
-        # take the chunks with it and leave nothing to run AfterZone on again.
-        argv.append("--keep")
-        changes.append("added --keep so the chunks survive the run")
-
-    # -d, the CVVDP display description.
-    for index in range(1, len(argv) - 1):
-        if argv[index] not in ("-d", "--display"):
-            continue
-        recorded = argv[index + 1]
-        found = resolve_lqtc_display_file(recorded, job.work_dir, tools_dir,
-                                          root_dir)
-        if found is None:
-            message = (
-                f"The display file this encode used is nowhere to be found:\n"
-                f"            -d {recorded}\n"
-                f"            Looked in video-input, tools\\LQTC, tools and the "
-                f"package folder.\n"
-                f"            Put it back (tools\\LQTC\\display.json is where "
-                f"this package keeps it)\n"
-                f"            and run AfterZone again - nothing else needs "
-                f"redoing.")
-            if lqtc_target_uses_cvvdp(argv):
-                die(message)
-            print(f"{YELLOW}[AfterZone] {message}{RESET}")
-            print(f"{YELLOW}            This encode's target does not use CVVDP, "
-                  f"so it may not be read at all.{RESET}")
-        elif found != recorded:
-            changes.append(f"the display file: {recorded} -> {found}")
-            argv[index + 1] = found
-        break
-
-    # -s, the scene list - which for an AfterZone run is the file the zones were
-    # just written into. A path that does not resolve is the dangerous one: LQTC
-    # would not fail, it would run scene detection and write a fresh scene file
-    # there, throwing the zones away and chunking the video differently from the
-    # chunks being reused.
-    scene_path = os.path.abspath(state["scene_path"])
-    recorded_index = None
-    for index in range(1, len(argv) - 1):
-        if argv[index] in ("-s", "--sc"):
-            recorded_index = index + 1
-            break
-    if recorded_index is not None:
-        recorded = argv[recorded_index]
-        current = recorded if os.path.isabs(recorded) \
-            else os.path.join(job.work_dir, recorded)
-        if os.path.abspath(current) != scene_path:
-            changes.append(f"the scene file: {recorded} -> {scene_path}")
-            argv[recorded_index] = scene_path
-    else:
-        # With no -s, LQTC derives <input folder>\<name>_scd.txt, which is where
-        # AfterZone stages it. Only say so when that somehow is not true.
-        default = os.path.abspath(job.scene_path_in(job.work_dir))
-        if default != scene_path:
-            changes.append(f"named the scene file explicitly: {scene_path}")
-            argv.extend(["-s", scene_path])
-
-    if not changes:
-        return argv
-
-    print(f"{YELLOW}[AfterZone] The recorded command has paths that do not "
-          f"resolve any more. Repairing{RESET}")
-    print(f"{YELLOW}            cmd.txt, because that is the command LQTC "
-          f"resumes with:{RESET}")
-    for change in changes:
-        print(f"{YELLOW}              {change}{RESET}")
-
-    backup_dir = os.path.join(job.hash_dir, "afterzone-backup")
-    os.makedirs(fs_path(backup_dir), exist_ok=True)
-    stamp = time.strftime("%Y%m%d-%H%M%S")
-    original = os.path.join(job.hash_dir, "cmd.txt")
-    if os.path.exists(fs_path(original)):
-        shutil.copy2(fs_path(original),
-                     fs_path(os.path.join(backup_dir, f"cmd.txt.{stamp}.bak")))
-    write_lqtc_cmd(job.hash_dir, argv)
-    state["argv"] = list(argv)
-    return argv
-
-
-def run_lqtc(job, state, tools_dir):
-    """Re-run the command LQTC recorded, which resumes the encode.
-
-    Nothing about the command is rebuilt or second-guessed beyond repairing
-    paths that no longer resolve (see repair_lqtc_cmd). LQTC reads cmd.txt
-    itself whenever its working folder still lists finished chunks and ignores
-    whatever it was given on the command line, so running anything else here
-    would only be misleading: the encode would still use cmd.txt.
-    """
-    argv = repair_lqtc_cmd(job, state, tools_dir)
-
-    # The zones exist in one file and nowhere else, and everything between
-    # writing it and here moves files around: the working folder and the scene
-    # file are staged into video-input, and cmd.txt may have been repaired to
-    # name a different -s. So the check is repeated against the file this exact
-    # command will open, which is the last moment it can still be caught. An
-    # encode started with a scene file that lost its zones cannot be told from a
-    # correct one until it finishes and the output is the size it always was.
-    launch_scene_path = lqtc_scene_file_for(job, argv)
-    if state.get("planned_scenes") is not None:
-        verify_lqtc_scenes(launch_scene_path, state["planned_scenes"],
-                           "the file the recorded command names")
-    elif not os.path.exists(launch_scene_path):
-        # A resumed run never planned, so there is nothing to compare against -
-        # but LQTC silently runs scene detection when this file is missing, and
-        # a fresh scene list would not match the chunks being reused.
-        die(f"The scene file LQTC's command names is not there:\n"
-            f"            {launch_scene_path}\n"
-            f"            It holds both the chunk boundaries and the zones, and "
-            f"LQTC would\n"
-            f"            quietly detect scenes again and encode against a chunk "
-            f"list that no\n"
-            f"            longer matches the finished chunks. A copy is in "
-            f"{os.path.join(job.hash_dir, 'afterzone-backup')}.")
-
-    av1_output = state["output_name"]
-    output_path = os.path.join(job.work_dir, av1_output)
-    if os.path.exists(output_path):
-        remove_file(output_path)
-
-    hr()
-    print(f"{BOLD}Running LQTC{RESET}")
-    print(f"Working folder: {job.work_dir}")
-    print(f"Command: {subprocess.list2cmdline(argv)}")
-    print("This is the command from cmd.txt, which is what LQTC resumes with.")
-    hr()
-
-    started = time.monotonic()
-    try:
-        if wakepy_keep is not None:
-            with wakepy_keep.running():
-                subprocess.check_call(argv, cwd=job.work_dir)
-        else:
-            subprocess.check_call(argv, cwd=job.work_dir)
-    except KeyboardInterrupt:
-        # The marker in temp\ is deliberately left in place: it is what makes
-        # the next run skip planning and resume this encode instead.
-        print()
-        print(f"{YELLOW}[AfterZone] Interrupted. Finished chunks are kept, so run "
-              f"AfterZone again to{RESET}")
-        print(f"{YELLOW}            carry on from the chunk it stopped at. Nothing "
-              f"needs to be redone.{RESET}")
-        sys.exit(1)
-    except subprocess.CalledProcessError as exc:
-        die(f"LQTC failed with exit code {exc.returncode}.\n"
-            f"            Finished chunks are kept, so running AfterZone again "
-            f"resumes this\n"
-            f"            encode instead of starting over.\n"
-            f"            Your original chunks are in "
-            f"{os.path.join(job.hash_dir, 'afterzone-backup')}")
-    elapsed = time.monotonic() - started
-    print(f"{GREEN}[AfterZone] LQTC finished in "
-          f"{int(elapsed // 60)}m {int(elapsed % 60)}s{RESET}")
-    return output_path
-
-
 def resolve_condor_exe(tools_dir):
-    condor_exe = os.path.join(tools_dir, "av1an", "condor.exe")
+    """av1an.exe: av1an 1.0 is the Condor rewrite and runs its condor.json jobs."""
+    condor_exe = os.path.join(tools_dir, "av1an", "av1an.exe")
     if not os.path.exists(condor_exe):
-        die(f"condor.exe was not found at {condor_exe}, so this Condor encode "
-            f"cannot be re-run.")
+        die(f"av1an.exe was not found at {condor_exe}, so this Quality Target "
+            f"encode cannot be re-run.")
     return condor_exe
 
 
@@ -5117,94 +4151,23 @@ def run_condor(job, state, tools_dir, root_dir):
     return output_path
 
 
-def read_encoding_settings_tag(mkv_path, tools_dir):
-    """Return the Encoded_Library_Settings tag of an existing mkv, or None.
-    Files tagged before the rename still carry ENCODING_SETTINGS, so accept
-    either name."""
-    mkvextract = os.path.join(tools_dir, "MKVToolNix", "mkvextract.exe")
-    if not mkv_path or not os.path.exists(mkv_path) or not os.path.exists(mkvextract):
-        return None
-
-    xml = b""
-    # New syntax first, then the older "mode first" form for good measure.
-    for cmd in ([mkvextract, mkv_path, "tags"], [mkvextract, "tags", mkv_path]):
-        try:
-            result = subprocess.run(cmd, capture_output=True)
-        except OSError:
-            return None
-        if result.returncode == 0 and result.stdout.strip():
-            xml = result.stdout
-            break
-    if not xml.strip():
-        return None
-
-    try:
-        root = ElementTree.fromstring(xml)
-    except ElementTree.ParseError:
-        return None
-    for simple in root.iter("Simple"):
-        name = (simple.findtext("Name") or "").strip().upper()
-        if name in ("ENCODED_LIBRARY_SETTINGS", "ENCODING_SETTINGS"):
-            value = (simple.findtext("String") or "").strip()
-            if value:
-                return value
-    return None
-
-
-def apply_encoding_settings_tag(mkv_path, settings, tools_dir):
-    """Write settings into the video track's Encoded_Library_Settings tag.
-    True on success."""
-    mkvpropedit = os.path.join(tools_dir, "MKVToolNix", "mkvpropedit.exe")
-    if not os.path.exists(mkvpropedit):
-        return False
-
-    xml = (
-        '<?xml version="1.0"?>\n'
-        "<Tags>\n  <Tag>\n    <Targets>\n      <TrackUID>1</TrackUID>\n"
-        "    </Targets>\n    <Simple>\n      <Name>Encoded_Library_Settings</Name>\n"
-        f"      <String>{xml_escape(settings)}</String>\n"
-        "    </Simple>\n  </Tag>\n</Tags>\n"
-    )
-    with tempfile.NamedTemporaryFile(delete=False, suffix=".xml", mode="w",
-                                    encoding="utf-8") as tmp:
-        tmp.write(xml)
-        tmp_path = tmp.name
-    try:
-        subprocess.run([mkvpropedit, mkv_path, "--tags", "track:v1:" + tmp_path],
-                       check=True, capture_output=True)
-        return True
-    except (subprocess.CalledProcessError, OSError):
-        return False
-    finally:
-        if os.path.exists(tmp_path):
-            os.remove(tmp_path)
-
-
 def tag_and_mux(job, av1_path, tools_dir, temp_dir, video_output_dir):
-    """Tag and mux the finished encode the way its own dispatcher does.
+    """Mux the finished encode the way its own dispatcher does.
 
-    av1an-dispatch.py, lqtc-dispatch.py and condor-dispatch.py all stage
-    <name>-av1.mkv in temp\\ and then run a tag script and a mux script there,
-    so the same pair is reused here - just the encoder's own pair. Condor shares
-    av1an-mux.py, exactly as condor-dispatch.py does.
+    av1an-dispatch.py and condor-dispatch.py both stage
+    <name>-av1.mkv in temp\\ and then run a mux script there, so the same mux
+    script is reused here. Condor shares av1an-mux.py, exactly as
+    condor-dispatch.py does. Their tag scripts are not run.
     """
     if not os.path.exists(av1_path):
         die(f"{job.encoder_name} did not produce {av1_path}")
 
     final = os.path.join(video_output_dir, f"{job.stem}-afterzone.mkv")
 
-    # The encoder settings of this encode are the ones from the original run, so
-    # inherit the Encoded_Library_Settings tag from the finished output instead of
-    # rebuilding it from whatever .bat happens to be marked as active now.
-    reference = find_encoded_output(video_output_dir, job.stem)
-    inherited = None
-    if reference and os.path.abspath(reference) != os.path.abspath(final):
-        inherited = read_encoding_settings_tag(reference, tools_dir)
-        if inherited:
-            print(f"[AfterZone] Encoder settings taken from "
-                  f"{os.path.basename(reference)}")
-
-    # Both helpers run with cwd=temp and glob *-av1.mkv there.
+    # AfterZone never writes, copies or rebuilds the Encoded_Library_Settings
+    # tag (MediaInfo's "Encoding settings"): no tag script runs and no tag is
+    # stamped onto the result. The mux script runs with cwd=temp and globs
+    # *-av1.mkv there.
     staged = os.path.join(temp_dir, f"{job.stem}-av1.mkv")
     if os.path.abspath(staged) != os.path.abspath(av1_path):
         if os.path.exists(staged):
@@ -5212,38 +4175,9 @@ def tag_and_mux(job, av1_path, tools_dir, temp_dir, video_output_dir):
         shutil.move(av1_path, staged)
         print(f"[AfterZone] Moved encode to {staged}")
 
-    # Condor has its own tag script but no mux script: condor-dispatch.py muxes
+    # Condor has no mux script of its own: condor-dispatch.py muxes
     # with av1an-mux.py, which only cares about the <name>-av1.mkv naming.
-    prefix = {"lqtc": "lqtc", "condor": "condor"}.get(job.kind, "av1an")
-    tag_script = os.path.join(tools_dir, f"{prefix}-tag.py")
-    mux_script = os.path.join(tools_dir,
-                              "av1an-mux.py" if job.is_condor
-                              else f"{prefix}-mux.py")
-
-    if inherited:
-        print("[AfterZone] Applying inherited encoder-settings tag...")
-        if not apply_encoding_settings_tag(staged, inherited, tools_dir):
-            print(f"{YELLOW}[AfterZone] Warning: could not copy the encoder-settings "
-                  f"tag.{RESET}")
-            inherited = None
-    elif job.is_lqtc or job.is_condor:
-        # lqtc-tag.py and condor-tag.py both rebuild the tag from the newest
-        # tools\bat-used-*.txt
-        # marker, which while AfterZone is running is AfterZone.bat's own - and
-        # that .bat holds none of the LQTC settings. Writing that would describe
-        # the encode wrongly, so leave the file untagged and say so.
-        print(f"{YELLOW}[AfterZone] No encoder-settings tag to inherit from the "
-              f"original output, so{RESET}")
-        print(f"{YELLOW}            {job.stem}-afterzone.mkv is left untagged: "
-              f"the settings of a{RESET}")
-        print(f"{YELLOW}            {job.encoder_name} encode are in its .bat, "
-              f"not in anything AfterZone can read here.{RESET}")
-    else:
-        print("[AfterZone] Applying encoder-settings tag...")
-        try:
-            subprocess.check_call([sys.executable, tag_script], cwd=temp_dir)
-        except subprocess.CalledProcessError:
-            print(f"{YELLOW}[AfterZone] Warning: tagging reported an error.{RESET}")
+    mux_script = os.path.join(tools_dir, "av1an-mux.py")
 
     print("[AfterZone] Muxing audio, subtitles and chapters back in...")
     try:
@@ -5259,11 +4193,6 @@ def tag_and_mux(job, av1_path, tools_dir, temp_dir, video_output_dir):
         print(f"{YELLOW}[AfterZone] Replacing existing {final}{RESET}")
         remove_file(final)
     shutil.move(muxed, final)
-
-    # mkvmerge may or may not carry track tags across, so stamp the finished file.
-    if inherited and not apply_encoding_settings_tag(final, inherited, tools_dir):
-        print(f"{YELLOW}[AfterZone] Warning: could not write the encoder-settings tag "
-              f"to {os.path.basename(final)}.{RESET}")
     return final
 
 
@@ -5286,8 +4215,7 @@ MARKER_STAGE_APPLYING = "applying"     # json files are being rewritten
 MARKER_STAGE_ENCODING = "encoding"     # rewritten; av1an is running
 
 MARKER_FIELDS = ("stage", "encoder", "input_file", "stem", "input_path",
-                 "zones_file", "scene_file", "output_file", "work_dir",
-                 "rest_dir", "hash_dir", "av1an_temp", "av1an_output",
+                 "zones_file", "output_file", "work_dir", "hash_dir", "av1an_temp", "av1an_output",
                  "workers", "worker_source", "video_params",
                  "chunks_total", "chunks_to_encode", "frames_total",
                  "started", "resumed", "resumes", "pid")
@@ -5296,8 +4224,8 @@ MARKER_HEADER = [
     "# AfterZone is part way through an encode.",
     "#",
     "# This file exists only while AfterZone has already rewritten the",
-    "# encoder's own state files (chunks.json / done.json for av1an, the scene",
-    "# file / done.txt for LQTC) and handed the job back to it. Start AfterZone",
+    "# encoder's own state files (chunks.json / done.json for av1an,",
+    "# condor.json for Condor) and handed the job back to it. Start AfterZone",
     "# again while it is here and it will modify nothing: it skips the zones",
     "# file and the whole plan, and just restarts the encoder, which continues",
     "# at the first chunk that is not finished yet.",
@@ -5377,8 +4305,7 @@ def find_marker(temp_dir, stem):
 
 
 def build_marker_data(job, plan, zones_path, workers, worker_source,
-                      video_params, total_frames, stage, av1_output=None,
-                      scene_path=None):
+                      video_params, total_frames, stage, av1_output=None):
     data = {
         "stage": stage,
         "encoder": job.kind,
@@ -5409,21 +4336,10 @@ def build_marker_data(job, plan, zones_path, workers, worker_source,
         # AfterZone resolves for av1an is never used. Record the real one.
         data["workers"] = str(condor_config_workers(job.config_path) or "")
         data["worker_source"] = "the workers recorded in condor.json"
-    elif job.is_lqtc:
-        # Where the working folder and the scene file belong once the encode is
-        # over, so a resumed run puts them back even though it never planned.
-        data["rest_dir"] = os.path.abspath(job.rest_dir or "")
-        data["scene_file"] = os.path.abspath(scene_path or "")
-        # The worker count AfterZone resolves for av1an means nothing here: LQTC
-        # takes it from the command it resumes with, so record that instead of a
-        # number this encode will never use.
-        argv = read_lqtc_cmd(job.hash_dir)
-        data["workers"] = lqtc_cmd_option(argv, "-w", "--worker") or "1"
-        data["worker_source"] = "the command in cmd.txt"
     return data
 
 
-def describe_remaining(job, scene_path=None):
+def describe_remaining(job):
     """'12 of 480 chunks still to encode', or None if the state is unreadable."""
     if job.is_condor:
         # No done list to read: a scene is finished when its chunk file is
@@ -5440,14 +4356,6 @@ def describe_remaining(job, scene_path=None):
                 job.chunk_dir, f"{job.chunk_label(index)}.{CONDOR_CHUNK_EXT}")))
         return f"{pending} of {len(scenes)} chunk(s) still to encode"
 
-    if job.is_lqtc:
-        scenes = read_lqtc_scenes(scene_path) if scene_path else None
-        if not scenes:
-            return None
-        _elapsed, done = read_lqtc_done(job.done_path)
-        pending = sum(1 for index in range(len(scenes)) if index not in done)
-        return f"{pending} of {len(scenes)} chunk(s) still to encode"
-
     try:
         with open(job.chunks_path, "r", encoding="utf-8") as handle:
             chunks = json.load(handle)
@@ -5461,6 +4369,168 @@ def describe_remaining(job, scene_path=None):
     pending = sum(1 for chunk in chunks
                   if f"{chunk.get('index', -1):05d}" not in done_map)
     return f"{pending} of {len(chunks)} chunk(s) still to encode"
+
+
+def adopt_marker_paths(job, marker):
+    """Point `job` at the working folder (and Condor config) the marker names.
+
+    The marker names the folder that run was encoding into, which is the one
+    to continue or roll back even if discovery would have preferred another.
+    """
+    done_name = "done.json"
+    # Condor's config sits outside the temp folder, so discovery could have
+    # paired this input with a different one.
+    if job.is_condor:
+        recorded_config = marker.get("condor_config") or ""
+        if recorded_config and os.path.exists(recorded_config):
+            job.config_path = recorded_config
+            job.chunks_path = recorded_config
+            job.done_path = recorded_config
+
+    hash_dir = marker.get("hash_dir") or ""
+    if hash_dir and os.path.isdir(hash_dir) and \
+            os.path.abspath(hash_dir) != os.path.abspath(job.hash_dir):
+        print(f"{YELLOW}[AfterZone] Using the {job.encoder_name} folder named in "
+              f"the marker instead of {job.hash_dir}{RESET}")
+        job.hash_dir = hash_dir
+        if not job.is_condor:
+            # Condor's two paths are the one config file, which the marker
+            # records separately: its location does not follow the temp folder.
+            job.chunks_path = os.path.join(hash_dir, "chunks.json")
+            job.done_path = os.path.join(hash_dir, done_name)
+        work_dir = marker.get("work_dir") or ""
+        job.work_dir = work_dir if os.path.isdir(work_dir) \
+            else os.path.dirname(hash_dir)
+
+
+def marker_stamp(marker):
+    """The marker's 'started' time in the stamp format backups are named with."""
+    try:
+        started = time.strptime(marker.get("started") or "", "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return None
+    return time.strftime("%Y%m%d-%H%M%S", started)
+
+
+def rollback_interrupted_encode(job, marker_path, marker):
+    """Undo an interrupted AfterZone encode, so the job can be started over.
+
+    The opposite of resume_encode: everything the interrupted run did to the
+    encoder's working folder is reversed from its own afterzone-backup\\ copies
+    -- chunks it re-encoded are deleted, the chunks it moved aside come back,
+    renumbered chunks get their old numbers back and the state files are put
+    back as they were -- and the marker is removed. The folder then describes
+    the original encode again, exactly as it did before that run planned it.
+
+    Returns False, having changed nothing, when it cannot be done safely.
+    """
+    adopt_marker_paths(job, marker)
+    encoding = marker.get("stage") != MARKER_STAGE_APPLYING
+    backup_dir = os.path.join(job.hash_dir, "afterzone-backup")
+    chunk_dir = job.chunk_dir
+    print(f"Discarding the interrupted AfterZone encode of this file and putting "
+          f"the {job.encoder_name}")
+    print(f"folder back as it was before it: {job.hash_dir}")
+
+    # Every file the interrupted run backed up carries the same stamp, taken
+    # just after the marker was written. Earlier stamps belong to older runs.
+    started = marker_stamp(marker)
+    stamps = set()
+    for path in glob.glob(os.path.join(glob.escape(backup_dir), "*")):
+        found = re.search(r"\.(\d{8}-\d{6})\.(?:bak|json)$", path)
+        if found and (started is None or found.group(1) >= started):
+            stamps.add(found.group(1))
+    stamp = min(stamps) if stamps else None
+
+    if stamp:
+        journal_path = os.path.join(backup_dir, f"rename-map.{stamp}.json")
+        journal = None
+        if os.path.exists(fs_path(journal_path)):
+            try:
+                with open(fs_path(journal_path), "r", encoding="utf-8") as handle:
+                    journal = json.load(handle)
+            except (OSError, ValueError) as exc:
+                print(f"{RED}[AfterZone] Cannot read {journal_path}: {exc}{RESET}")
+                print("            Nothing was changed; the encode stays "
+                      "resumable.")
+                return False
+
+        if journal:
+            def index_of(name):
+                return int(name.rsplit(".", 1)[0])
+
+            moved = journal.get("moved_to_backup") or []
+            renames = journal.get("renames") or []
+            before = int(journal.get("chunks_before") or 0)
+            after = int(journal.get("chunks_after") or 0)
+            replaced = {index_of(name) for name in moved}
+            renamed_from = {index_of(item["from"]) for item in renames}
+            renamed_to = {index_of(item["to"]) for item in renames}
+            carried = renamed_to | (set(range(before)) - replaced - renamed_from)
+            fresh = set(range(after)) - carried
+
+            deleted = 0
+            if encoding and os.path.isdir(fs_path(chunk_dir)):
+                # Only once the rewrite had finished: before that, a file at
+                # one of these numbers can still be an original chunk.
+                for entry in os.listdir(fs_path(chunk_dir)):
+                    label = entry.split(".", 1)[0]
+                    if label.isdigit() and int(label) in fresh:
+                        if remove_file(os.path.join(chunk_dir, entry)):
+                            deleted += 1
+            if deleted:
+                print(f"[AfterZone] Deleted {deleted} chunk file(s) the "
+                      f"interrupted run re-encoded")
+
+            # Lowest new number first: a chunk's old number is never above its
+            # new one, so its old slot has always been vacated by then.
+            undone = 0
+            for item in sorted(renames, key=lambda item: index_of(item["to"])):
+                source = os.path.join(chunk_dir, item["to"])
+                destination = os.path.join(chunk_dir, item["from"])
+                if not os.path.exists(fs_path(source)) or \
+                        os.path.exists(fs_path(destination)):
+                    continue                  # this rename never happened
+                os.replace(fs_path(source), fs_path(destination))
+                undone += 1
+            if undone:
+                print(f"[AfterZone] Gave {undone} chunk file(s) their original "
+                      f"numbers back")
+
+            returned = 0
+            for name in moved:
+                source = os.path.join(backup_dir, name)
+                destination = os.path.join(chunk_dir, name)
+                if os.path.exists(fs_path(source)) and \
+                        not os.path.exists(fs_path(destination)):
+                    shutil.move(fs_path(source), fs_path(destination))
+                    returned += 1
+            if returned:
+                print(f"[AfterZone] Moved {returned} original chunk file(s) back "
+                      f"into {os.path.basename(chunk_dir)}\\")
+
+        # The state files as they were just before the interrupted run.
+        restored = []
+        suffix = f".{stamp}.bak"
+        for path in glob.glob(os.path.join(glob.escape(backup_dir), "*" + suffix)):
+            name = os.path.basename(path)[:-len(suffix)]
+            target = os.path.join(job.hash_dir, name)
+            if job.is_condor and job.config_path and \
+                    name == os.path.basename(job.config_path):
+                target = job.config_path
+            make_writable(target)
+            shutil.copy2(fs_path(path), fs_path(target))
+            restored.append(name)
+        if restored:
+            print(f"[AfterZone] Restored {', '.join(sorted(restored))} from "
+                  f"afterzone-backup\\")
+    else:
+        print("[AfterZone] The interrupted run had not changed anything yet.")
+
+    remove_marker(marker_path)
+    print(f"[AfterZone] Removed {os.path.basename(marker_path)}")
+    print()
+    return True
 
 
 def resume_encode(job, marker_path, marker, av1an_exe, tools_dir, temp_dir,
@@ -5493,44 +4563,14 @@ def resume_encode(job, marker_path, marker, av1an_exe, tools_dir, temp_dir,
     if job.is_condor:
         done_name = os.path.basename(job.config_path or "condor.json")
         state_names = done_name
-    elif job.is_lqtc:
-        done_name = "done.txt"
-        state_names = "cmd.txt / done.txt"
     else:
         done_name = "done.json"
         state_names = "chunks.json / done.json"
 
-    # The marker names the config that run was encoding from. Condor's config
-    # sits outside the temp folder, so discovery could have paired this input
-    # with a different one.
-    if job.is_condor:
-        recorded_config = marker.get("condor_config") or ""
-        if recorded_config and os.path.exists(recorded_config):
-            job.config_path = recorded_config
-            job.chunks_path = recorded_config
-            job.done_path = recorded_config
-
-    # The marker names the folder that run was encoding into, which is the one
-    # to continue even if discovery would have preferred a different one.
-    hash_dir = marker.get("hash_dir") or ""
-    if hash_dir and os.path.isdir(hash_dir) and \
-            os.path.abspath(hash_dir) != os.path.abspath(job.hash_dir):
-        print(f"{YELLOW}[AfterZone] Using the {encoder_name} folder named in the "
-              f"marker instead of {job.hash_dir}{RESET}")
-        job.hash_dir = hash_dir
-        if not job.is_condor:
-            # Condor's two paths are the one config file, which the marker
-            # records separately: its location does not follow the temp folder.
-            job.chunks_path = os.path.join(hash_dir, "chunks.json")
-            job.done_path = os.path.join(hash_dir, done_name)
-        work_dir = marker.get("work_dir") or ""
-        job.work_dir = work_dir if os.path.isdir(work_dir) \
-            else os.path.dirname(hash_dir)
+    adopt_marker_paths(job, marker)
 
     required = [job.done_path]
-    if job.is_lqtc:
-        required.append(job.cmd_path)
-    elif not job.is_condor:
+    if not job.is_condor:
         required.append(job.chunks_path)
     if not all(os.path.exists(path) for path in required):
         print(f"{RED}[AfterZone] The {encoder_name} folder in the marker no longer "
@@ -5541,76 +4581,9 @@ def resume_encode(job, marker_path, marker, av1an_exe, tools_dir, temp_dir,
         print(f"            {marker_path}")
         return None
 
-    scene_path = None
-    if job.is_lqtc:
-        # The scene file carries the zones the interrupted run wrote, so losing
-        # it would mean LQTC re-detecting scenes and encoding something else
-        # entirely into a chunk list that no longer matches.
-        recorded = marker.get("scene_file") or ""
-        for candidate in (recorded, job.scene_path_in(job.work_dir),
-                          job.scene_path_in(job.rest_dir or job.work_dir)):
-            if candidate and os.path.exists(candidate):
-                scene_path = candidate
-                break
-        if scene_path is None:
-            print(f"{RED}[AfterZone] The LQTC scene file for this encode is "
-                  f"gone:{RESET}")
-            print(f"            {recorded or job.scene_path_in(job.work_dir)}")
-            print("            It holds both the chunk boundaries and the zones "
-                  "that were applied,")
-            print("            so the encode cannot be continued without it. A "
-                  "copy is in")
-            print(f"            {os.path.join(job.hash_dir, 'afterzone-backup')} "
-                  f"if the run got far enough to make one.")
-            return None
-
-    remaining = describe_remaining(job, scene_path)
+    remaining = describe_remaining(job)
     if remaining:
         print(f"Right now: {remaining}.")
-
-    if job.is_lqtc:
-        # A resumed run deliberately changes nothing, which means it also cannot
-        # put zones into a scene file that has none -- and LQTC will re-encode
-        # every freed chunk to exactly what it already was, finish without an
-        # error and produce an output the same size as the one it replaced. That
-        # is the only way this tool can fail silently, so the file is read here
-        # and the user is told what is actually in it.
-        zoned = len([1 for _start, params in (read_lqtc_scenes(scene_path) or [])
-                     if params])
-        planned = re.sub(r"\D", "", marker.get("chunks_to_encode") or "")
-        print(f"Scene file:  {scene_path}")
-        print(f"             {zoned} scene(s) carry zone parameters.")
-        if not zoned:
-            print()
-            print(f"{RED}[AfterZone] That scene file holds no zone parameters at "
-                  f"all.{RESET}")
-            print(f"{YELLOW}            The zones reach LQTC through this file "
-                  f"and nothing else, so the{RESET}")
-            print(f"{YELLOW}            interrupted run did not get as far as "
-                  f"writing them"
-                  f"{' (it planned ' + planned + ' chunk(s))' if planned else ''}"
-                  f".{RESET}")
-            print(f"{YELLOW}            Resuming now re-encodes those chunks to "
-                  f"exactly what they already{RESET}")
-            print(f"{YELLOW}            are: it will take just as long and the "
-                  f"output will be the same{RESET}")
-            print(f"{YELLOW}            size as "
-                  f"{job.stem}-output.mkv.{RESET}")
-            print()
-            print("To apply the zones instead, restore this encode from")
-            print(f"  {os.path.join(job.hash_dir, 'afterzone-backup')}")
-            print("(put the .obu files back in encode\\ and the .bak state files "
-                  "back), delete")
-            print(f"  {marker_path}")
-            print("and run AfterZone again so it plans the job from scratch.")
-            print()
-            if ask("Resume anyway, knowing the zones are not in it? [y/n]: ",
-                   {"y", "n"}) != "y":
-                print("Nothing was changed. The marker is still there, so this "
-                      "encode can be")
-                print("resumed later.")
-                return None
-            print()
 
     if marker.get("stage") == MARKER_STAGE_APPLYING:
         print()
@@ -5650,8 +4623,7 @@ def resume_encode(job, marker_path, marker, av1an_exe, tools_dir, temp_dir,
         if state is None:
             return None
         # The zones already went into condor.json before the interruption, so
-        # a resumed run reads them straight back out of the scene array. Unlike
-        # the LQTC path there is no separate file that could have been lost.
+        # a resumed run reads them straight back out of the scene array.
         zoned = len(state["pending"])
         print(f"Config:      {job.config_path}")
         print(f"             {zoned} scene(s) still have no chunk file.")
@@ -5671,49 +4643,6 @@ def resume_encode(job, marker_path, marker, av1an_exe, tools_dir, temp_dir,
         av1_path = run_condor(job, state, tools_dir,
                               os.path.dirname(tools_dir))
         final = tag_and_mux(job, av1_path, tools_dir, temp_dir, video_output_dir)
-        remove_marker(marker_path)
-        return final
-
-    if job.is_lqtc:
-        print()
-        print(f"{GREEN}[AfterZone] Nothing on disk is being changed. LQTC is "
-              f"being restarted with the{RESET}")
-        print(f"{GREEN}            command in cmd.txt, which continues at the "
-              f"first chunk that is not{RESET}")
-        print(f"{GREEN}            listed in done.txt.{RESET}")
-
-        argv = read_lqtc_cmd(job.hash_dir)
-        if not argv:
-            print(f"{RED}[AfterZone] cmd.txt is empty or unreadable, so there is "
-                  f"no command to resume with.{RESET}")
-            return None
-        _source, output_name = lqtc_cmd_positionals(argv)
-        state = {
-            "argv": argv,
-            "scene_path": scene_path,
-            # The name recorded in the marker is the one the interrupted run
-            # was already encoding to; cmd.txt is only the fallback.
-            "output_name": marker.get("av1an_output") or output_name
-                           or f"{job.stem}_xav.mkv",
-        }
-
-        update_marker(marker_path,
-                      stage=MARKER_STAGE_ENCODING,
-                      resumed=time.strftime("%Y-%m-%d %H:%M:%S"),
-                      resumes=int(re.sub(r"\D", "", marker.get("resumes") or "0")
-                                  or 0) + 1,
-                      pid=os.getpid())
-
-        # Staging is a move, not an edit: it only puts the working folder and
-        # the scene file back where LQTC looks for them.
-        job.rest_dir = job.rest_dir or marker.get("rest_dir") or temp_dir
-        stage_lqtc_workdir(job, state)
-        update_marker(marker_path, hash_dir=os.path.abspath(job.hash_dir),
-                      scene_file=os.path.abspath(state["scene_path"]))
-
-        av1_path = run_lqtc(job, state, tools_dir)
-        final = tag_and_mux(job, av1_path, tools_dir, temp_dir, video_output_dir)
-        restore_lqtc_workdir(job, state["scene_path"])
         remove_marker(marker_path)
         return final
 
@@ -5800,181 +4729,28 @@ def load_av1an_state(job):
     }
 
 
-def load_lqtc_state(job, ffprobe, video_output_dir, tools_dir):
-    """Everything the plan needs, read out of an LQTC working folder.
+def warn_about_dropped_params(zones, chunks):
+    """Flags the chunks under a zone were encoded with that its line leaves out.
 
-    None when this encode cannot be worked with; the reason is printed. The
-    checks are deliberately strict, because every reused chunk is trusted to
-    still cover exactly the frames the scene file says it does - and if the
-    scene file has moved on since the encode, the result would be a video with
-    frames missing or repeated rather than an error.
-    """
-    argv = read_lqtc_cmd(job.hash_dir)
-    if not argv:
-        print(f"{RED}[AfterZone] Could not read the command in "
-              f"{os.path.join(job.hash_dir, 'cmd.txt')}.{RESET}")
-        return None
-
-    if lqtc_cmd_has_flag(argv, "-r", "--range"):
-        print(f"{RED}[AfterZone] This encode was made with LQTC's -r/--range "
-              f"(trim and splice).{RESET}")
-        print("            That rewrites the scene list before chunking, so the "
-              "scene file no")
-        print("            longer says which frames a chunk holds and AfterZone "
-              "cannot map")
-        print("            zones onto it. Skipping this file.")
-        return None
-
-    encoder = (lqtc_cmd_option(argv, "-e", "--encoder") or "svt-av1").lower()
-    if encoder != "svt-av1":
-        print(f"{RED}[AfterZone] This encode used LQTC with -e {encoder}.{RESET}")
-        print("            AfterZone only handles LQTC's svt-av1 output, which is "
-              "the only one")
-        print("            the .bat files in this package produce. Skipping this "
-              "file.")
-        return None
-
-    _source, output_name = lqtc_cmd_positionals(argv)
-    # LQTC's own default when no output is named (apply_defaults() in main.rs).
-    output_name = output_name or f"{job.stem}_xav.mkv"
-    if not output_name.lower().endswith(".mkv"):
-        print(f"{RED}[AfterZone] This encode wrote {output_name}.{RESET}")
-        print("            AfterZone muxes the result with lqtc-mux.py, which "
-              "works on mkv only.")
-        print("            Skipping this file.")
-        return None
-
-    global_params = (lqtc_cmd_option(argv, "-p", "--param") or "").split()
-
-    # -s points somewhere explicit; otherwise LQTC derives the name from the
-    # input, and lqtc-dispatch.py parks that file in temp\ after the encode.
-    scene_path = None
-    recorded = lqtc_cmd_option(argv, "-s", "--sc")
-    candidates = []
-    if recorded:
-        candidates.append(recorded if os.path.isabs(recorded)
-                          else os.path.join(job.work_dir, recorded))
-    candidates.append(job.scene_path_in(job.work_dir))
-    if job.rest_dir:
-        candidates.append(job.scene_path_in(job.rest_dir))
-    for candidate in candidates:
-        if os.path.exists(candidate):
-            scene_path = candidate
-            break
-    if scene_path is None:
-        print(f"{RED}[AfterZone] The LQTC scene file for this encode is not "
-              f"there:{RESET}")
-        for candidate in candidates:
-            print(f"            {candidate}")
-        print("            It is the chunk list, so without it the finished "
-              "chunks cannot be")
-        print("            matched to frames. Skipping this file.")
-        return None
-
-    scenes = read_lqtc_scenes(scene_path)
-    if not scenes:
-        print(f"{RED}[AfterZone] {scene_path} has no scene lines; skipping.{RESET}")
-        return None
-
-    # Checked now rather than at launch: the encoder gets this path out of
-    # cmd.txt and dies on it, and by then the working folder has been rewritten.
-    display = lqtc_cmd_option(argv, "-d", "--display")
-    if display and lqtc_target_uses_cvvdp(argv) and resolve_lqtc_display_file(
-            display, job.work_dir, tools_dir, os.path.dirname(tools_dir)) is None:
-        print(f"{RED}[AfterZone] This encode's quality target uses CVVDP, which "
-              f"needs the display file{RESET}")
-        print(f"            named in its command, and that file is not there: "
-              f"-d {display}")
-        print("            Looked in video-input, tools\\LQTC, tools and the "
-              "package folder.")
-        print("            Put it back (tools\\LQTC\\display.json is where this "
-              "package keeps it)")
-        print("            and run AfterZone again. Skipping this file.")
-        return None
-
-    elapsed, done = read_lqtc_done(job.done_path)
-    chunk_log = read_lqtc_chunk_log(job.chunks_path)
-
-    stray = [index for index in done if index >= len(scenes)]
-    if stray:
-        print(f"{RED}[AfterZone] done.txt lists chunk {stray[0]} but the scene "
-              f"file only has {len(scenes)} scene(s).{RESET}")
-        print("            The scene file has changed since the encode, so the "
-              "finished chunks")
-        print("            no longer line up with it. Skipping this file.")
-        return None
-
-    fps = probe_frame_rate(ffprobe, job.source)
-    total_frames = lqtc_total_frames(
-        scenes, done, chunk_log, ffprobe,
-        [find_encoded_output(video_output_dir, job.stem), job.source])
-
-    chunks = build_lqtc_chunks(scenes, total_frames, global_params, fps, chunk_log)
-
-    # Same check the other way round: a scene's length has to be the frame count
-    # that was actually encoded for it.
-    for chunk in chunks:
-        record = done.get(chunk["index"])
-        if not record:
-            continue
-        expected = chunk["end_frame"] - chunk["start_frame"]
-        if int(record["frames"]) != expected:
-            print(f"{RED}[AfterZone] Chunk {chunk['index']:04d} was encoded with "
-                  f"{record['frames']} frames but the scene{RESET}")
-            print(f"            file gives it {expected} (frames "
-                  f"{chunk['start_frame']}-{chunk['end_frame']}).")
-            print("            The scene file and the finished chunks disagree, "
-                  "so reusing them")
-            print("            would produce a broken video. Skipping this file.")
-            return None
-
-    long_scenes = [chunk["index"] for chunk in chunks
-                   if chunk["end_frame"] - chunk["start_frame"]
-                   > LQTC_MAX_SCENE_FRAMES]
-    if long_scenes:
-        print(f"{YELLOW}[AfterZone] {len(long_scenes)} scene(s) are longer than "
-              f"{LQTC_MAX_SCENE_FRAMES} frames, which LQTC{RESET}")
-        print(f"{YELLOW}            refuses to start on. That is how the scene "
-              f"file already is, not{RESET}")
-        print(f"{YELLOW}            something AfterZone did, and the re-encode "
-              f"will fail on it.{RESET}")
-
-    return {
-        "chunks": chunks,
-        "scenes": scenes,
-        "scene_path": scene_path,
-        "argv": argv,
-        "global_params": global_params,
-        "output_name": output_name,
-        "done": done,
-        "elapsed": elapsed,
-        "chunk_log": chunk_log,
-        "done_sizes": {index: record["size_bytes"]
-                       for index, record in done.items()},
-        "total_frames": total_frames,
-        "fps": fps,
-        "pending": [chunk for chunk in chunks if chunk["index"] not in done],
-    }
-
-
-def warn_about_lqtc_zone_params(zones):
-    """Flag zone parameters LQTC will refuse to start on.
-
-    val() in lqtc-build\\src\\svterr.rs walks the parameter string in
-    flag/value pairs and errors on a flag with nothing after it, so a bare
-    switch stops the whole encode - after AfterZone has already rewritten the
-    scene file. Saying so before the confirmation prompt is the difference
-    between editing one zone line and restoring from afterzone-backup.
+    An av1an zone line is passed to av1an as the complete parameter set, so a
+    flag missing from it is not kept: the encoder falls back to its default.
     """
     for zone in zones:
-        for flag, value in parse_params(zone.params):
-            if value is None:
-                print(f"{YELLOW}[AfterZone] Line {zone.line_number}: '{flag}' has "
-                      f"no value.{RESET}")
-                print(f"{YELLOW}            LQTC requires a value for every "
-                      f"parameter and refuses to start{RESET}")
-                print(f"{YELLOW}            otherwise, so write it as e.g. "
-                      f"'{flag} 1'.{RESET}")
+        given = {flag for flag, _ in parse_params(zone.params)}
+        missing = []
+        for chunk in chunks:
+            if not zone.overlaps(chunk["start_frame"], chunk["end_frame"]):
+                continue
+            for flag, _ in parse_params([str(t) for t in
+                                         chunk.get("video_params") or []]):
+                if flag not in given and flag not in missing:
+                    missing.append(flag)
+        if missing:
+            print(f"{YELLOW}[AfterZone] Line {zone.line_number}: zone lines are "
+                  f"passed to av1an as the complete settings, and this one leaves "
+                  f"out{RESET}")
+            print(f"{YELLOW}            {' '.join(missing)}, which the encode used. "
+                  f"Those frames get the encoder's defaults for them.{RESET}")
 
 
 def load_condor_state(job, ffprobe):
@@ -6061,7 +4837,7 @@ def describe_condor_encode(job, state):
     body = (metric.get(metric_name) or {}) if isinstance(metric, dict) else {}
     target_range = body.get("target_range")
 
-    print(f"Encoder: Condor (condor.exe), {state['encoder_key'] or 'unknown'}")
+    print(f"Encoder: Av1an quality target, {state['encoder_key'] or 'unknown'}")
     if target_range and len(target_range) == 2:
         print(f"Quality target: {metric_name} {target_range[0]:g}-{target_range[1]:g}"
               f"   quantizer range: "
@@ -6078,24 +4854,6 @@ def describe_condor_encode(job, state):
     print()
 
 
-def describe_lqtc_encode(job, state):
-    """The few lines of context the plan is easier to read with."""
-    argv = state["argv"]
-    target = lqtc_cmd_option(argv, "-t", "--tq")
-    crf_range = lqtc_cmd_option(argv, "-f", "--qp")
-    workers = lqtc_cmd_option(argv, "-w", "--worker")
-    print(f"Encoder: LQTC ({os.path.basename(argv[0])})")
-    if target:
-        print(f"Quality target: {target}"
-              + (f"   CRF range: {crf_range}" if crf_range else ""))
-    print(f"Encode workers: {workers or '1'}  (from the command in cmd.txt, "
-          f"which is what LQTC resumes with)")
-    if state["global_params"]:
-        print(f"Global encoder parameters: {' '.join(state['global_params'])}")
-    print(f"Scene file: {state['scene_path']}")
-    print()
-
-
 def print_intro(fork):
     hr()
     print(f"{BOLD}AfterZone{RESET}")
@@ -6104,9 +4862,9 @@ def print_intro(fork):
     print("It will remove encoded chunks from the encoder's working folder and edit")
     print("its state files so only the chunks that need new settings are encoded.")
     print()
-    print("It works with all three encoders in this package - av1an, LQTC and")
-    print("Condor - and reads which one produced an encode off the working folder")
-    print("it left behind.")
+    print("It works with both encoders in this package - av1an and Condor - and")
+    print("reads which one produced an encode off the working folder it left")
+    print("behind.")
     print()
     print("Zone edges do not have to line up with the chunks. An edge inside a chunk")
     print("splits that chunk, the same way zones would have during a fresh encode, so")
@@ -6118,10 +4876,6 @@ def print_intro(fork):
     print(f"  {fork}")
     print("  (that is tools\\av1an\\SvtAv1EncApp.exe, put there by the last .bat you")
     print("   ran. Run that .bat again first if you want a different fork.)")
-    print(f"{BLUE}LQTC encodes are re-run with the exact command the encode itself "
-          f"used,{RESET}")
-    print("  which is the only thing LQTC will resume with, so the build, the worker")
-    print("  counts and the quality target all stay as they were.")
     print(f"{BLUE}Condor encodes get their zones written into condor.json, which is "
           f"the{RESET}")
     print("  only way to zone one: condor has no zones option of its own. The")
@@ -6172,9 +4926,8 @@ def main():
         if os.path.isdir(entry):
             os.environ["PATH"] = entry + os.pathsep + os.environ.get("PATH", "")
 
-    # av1an.exe is not checked here any more: an LQTC encode never touches it,
-    # and refusing to start over a missing av1an would block a package that is
-    # only used for quality target encodes. The av1an path checks it per job.
+    # av1an.exe is not checked here: a Condor encode never touches it. The
+    # av1an path checks it per job.
     for directory in (video_input_dir, video_output_dir):
         if not os.path.isdir(directory):
             short = os.path.join(os.path.basename(root_dir),
@@ -6205,9 +4958,6 @@ def main():
                       f"video-input\\{stem}\\.<hash>\\chunks.json")
                 print(f"      any video-input\\.<hash>\\chunks.json naming "
                       f"{stem}.vpy (av1an), and")
-                print(f"      any temp\\.<hash>\\cmd.txt or "
-                      f"video-input\\.<hash>\\cmd.txt naming "
-                      f"{os.path.basename(source)} (LQTC)")
                 print(f"      temp\\{stem}{CONDOR_CONFIG_SUFFIX} beside "
                       f"temp\\{stem}{CONDOR_TEMP_SUFFIX}\\{CONDOR_SCENES_DIR} "
                       f"(Condor)")
@@ -6259,9 +5009,8 @@ def main():
     if len(needs_zones) > 1:
         batch = ask_batch_zone_settings(needs_zones)
 
-    # Only meaningful for av1an. An LQTC encode's worker count is part of the
-    # command line it is resumed with, and a Condor one is in its config, so
-    # neither is chosen here.
+    # Only meaningful for av1an. A Condor encode's worker count is in its
+    # config, so it is not chosen here.
     workers, worker_source = resolve_worker_count(tools_dir, root_dir)
     if any(job.kind == "av1an" for job in jobs):
         print(f"Encode workers: {workers}  (from {worker_source})")
@@ -6271,6 +5020,32 @@ def main():
     # Set when the encode is approved. That approval is for the run, not for one
     # file: a folder of episodes is confirmed once and then left to finish.
     encode_all = False
+    # Set when 'Start over' is chosen with more than one file: from then on every
+    # file's zones file is regenerated instead of planned. `revisit` holds the
+    # files before that prompt, which the loop has already passed.
+    starting_over = False
+    revisit = []
+
+    def load_job_state(job):
+        """The encoder's chunk state for `job`, or None if it cannot be read."""
+        if job.is_condor:
+            return load_condor_state(job, ffprobe_exe)
+        if not os.path.exists(av1an_exe):
+            print(f"{RED}[AfterZone] av1an.exe not found at {av1an_exe}, so "
+                  f"this av1an encode cannot be re-run.{RESET}")
+            return None
+        return load_av1an_state(job)
+
+    def start_over_eligible(job):
+        """Whether 'Start over' would replace this file's zones file.
+
+        A file with an interrupted AfterZone encode is included: starting over
+        discards that encode rather than resuming it.
+        """
+        zones = os.path.join(video_input_dir, f"{job.stem}.txt")
+        return (os.path.exists(zones)
+                and zones not in zones_written
+                and find_encoded_output(video_output_dir, job.stem))
 
     for index, job in enumerate(jobs):
         hr()
@@ -6281,6 +5056,12 @@ def main():
         # everything else: the state files were already rewritten for it, so the
         # only correct thing to do is hand it back to the encoder untouched.
         marker_path, marker = find_marker(temp_dir, job.stem)
+        if marker and starting_over:
+            # 'Start over' means from scratch: the interrupted encode is thrown
+            # away and its folder put back as it was, never resumed.
+            if not rollback_interrupted_encode(job, marker_path, marker):
+                continue
+            marker = None
         if marker:
             final = resume_encode(job, marker_path, marker, av1an_exe, tools_dir,
                                   temp_dir, video_input_dir, video_output_dir,
@@ -6297,17 +5078,7 @@ def main():
                 hr()
             continue
 
-        if job.is_condor:
-            state = load_condor_state(job, ffprobe_exe)
-        elif job.is_lqtc:
-            state = load_lqtc_state(job, ffprobe_exe, video_output_dir,
-                                    tools_dir)
-        else:
-            if not os.path.exists(av1an_exe):
-                print(f"{RED}[AfterZone] av1an.exe not found at {av1an_exe}, so "
-                      f"this av1an encode cannot be re-run.{RESET}")
-                continue
-            state = load_av1an_state(job)
+        state = load_job_state(job)
         if state is None:
             continue
 
@@ -6316,8 +5087,6 @@ def main():
         fps = state["fps"]
         if job.is_condor:
             describe_condor_encode(job, state)
-        elif job.is_lqtc:
-            describe_lqtc_encode(job, state)
 
         pending = state["pending"]
         if pending:
@@ -6326,6 +5095,16 @@ def main():
             print("            They will be encoded too. Zones still apply normally.")
 
         zones_path = os.path.join(video_input_dir, f"{job.stem}.txt")
+        if starting_over and os.path.exists(zones_path):
+            print(f"Starting over: replacing {zones_path} with a freshly "
+                  f"generated zones file.")
+            print()
+            if generate_zones_file(job, chunks, total_frames, fps, zones_path,
+                                   video_output_dir, ffprobe_exe, temp_dir,
+                                   settings=batch):
+                zones_written.append(zones_path)
+            continue
+
         if not os.path.exists(zones_path) and batch is not None:
             if not batch.generate_missing:
                 print(f"{YELLOW}No zones file at {zones_path}, and the batch "
@@ -6391,20 +5170,13 @@ def main():
                       f"'{zone.encoder}' does not match the encode's "
                       f"'{chunk_encoder}'. Continuing; parameters are passed through "
                       f"as written.{RESET}")
-            if job.is_lqtc and zone.reset:
-                print(f"{YELLOW}[AfterZone] Line {zone.line_number}: 'reset' is "
-                      f"ignored for an LQTC encode.{RESET}")
-                print(f"{YELLOW}            LQTC applies a scene's parameters on "
-                      f"top of the global ones itself,{RESET}")
-                print(f"{YELLOW}            so there is no per-chunk parameter set "
-                      f"for it to replace. The{RESET}")
-                print(f"{YELLOW}            line's parameters are used as an "
-                      f"override, as they would be without it.{RESET}")
 
-        if job.is_lqtc:
-            warn_about_lqtc_zone_params(zones)
-
-        plan = build_plan(chunks, zones)
+        # av1an zone lines carry every setting and are passed through as
+        # written; Condor still merges a line onto the scene's own.
+        replace_params = not job.is_condor
+        if replace_params:
+            warn_about_dropped_params(zones, chunks)
+        plan = build_plan(chunks, zones, replace=replace_params)
         if not plan.reencodes:
             print(f"{RED}[AfterZone] No chunk overlaps any zone; nothing to do.{RESET}")
             continue
@@ -6440,19 +5212,52 @@ def main():
                 print(f"      This also encodes the other {later} file(s) that have "
                       f"a zones file,")
                 print("      without asking again for each one.")
-            print(f"  {BOLD}2{RESET} - Start over: measure the finished encode again "
-                  f"and replace")
-            print(f"      {os.path.basename(zones_path)} with a freshly generated "
-                  f"zones file.")
-            print("      Nothing is re-encoded, and your current zone lines are "
-                  "overwritten.")
+            # Start over means every file, not this one: the zones files of a
+            # batch are a set, and replacing one while keeping the others' old
+            # lines is never what was asked for. Earlier files that never
+            # reached this prompt (no usable lines, nothing overlapping) are
+            # included too; a file whose zones file was written this run, or
+            # whose encode is mid-resume, is not.
+            start_over = [other for other in jobs
+                          if other is job or start_over_eligible(other)]
+            if len(start_over) > 1:
+                print(f"  {BOLD}2{RESET} - Start over: measure every finished "
+                      f"encode again and replace the zones")
+                print(f"      files of all {len(start_over)} files with freshly "
+                      f"generated ones.")
+                print("      Nothing is re-encoded, and all your current zone lines "
+                      "are overwritten.")
+                interrupted = len([other for other in start_over
+                                   if find_marker(temp_dir, other.stem)[1]])
+                if interrupted:
+                    print(f"      {interrupted} interrupted AfterZone encode(s) "
+                          f"are discarded, not resumed:")
+                    print("      their working folders are put back as they "
+                          "were before it.")
+            else:
+                print(f"  {BOLD}2{RESET} - Start over: measure the finished encode "
+                      f"again and replace")
+                print(f"      {os.path.basename(zones_path)} with a freshly "
+                      f"generated zones file.")
+                print("      Nothing is re-encoded, and your current zone lines are "
+                      "overwritten.")
             print(f"  {BOLD}3{RESET} - Exit without changing anything")
             print()
             answer = ask("Enter 1, 2 or 3: ", {"1", "2", "3"})
             print()
             if answer == "2":
-                print(f"Replacing {zones_path} with a freshly generated zones file.")
-                print()
+                if len(start_over) > 1:
+                    # Fresh answers rather than the missing-zones batch, if
+                    # there was one: those may have said to skip generating.
+                    batch = ask_batch_zone_settings(start_over, replacing=True)
+                    starting_over = True
+                    # Files before this one are not reached by the loop again.
+                    revisit = [other for other in jobs[:index]
+                               if other in start_over]
+                else:
+                    print(f"Replacing {zones_path} with a freshly generated zones "
+                          f"file.")
+                    print()
                 # Same call the missing-zones branch makes, and it ends on its
                 # own prompt, so this job is done for this run either way. With
                 # batch settings in hand it uses those, exactly as a generated
@@ -6473,13 +5278,6 @@ def main():
         video_params = baseline_video_params(plan)
         encoder_name = job.encoder_name
 
-        if job.is_lqtc:
-            # A move, not an edit: LQTC only finds its working folder next to
-            # the input, and lqtc-dispatch.py parked it in temp\. Done before
-            # the marker so an interruption here leaves an untouched encode that
-            # the next run simply plans again.
-            stage_lqtc_workdir(job, state)
-
         # Written before the first edit, not after it: from here on the
         # encoder's working folder is part way through being converted, and the
         # marker is what stops a second run planning it all over again.
@@ -6488,8 +5286,7 @@ def main():
                      build_marker_data(job, plan, zones_path, workers,
                                        worker_source, video_params, total_frames,
                                        MARKER_STAGE_APPLYING,
-                                       av1_output=state.get("output_name"),
-                                       scene_path=state.get("scene_path")))
+                                       av1_output=state.get("output_name")))
         print(f"[AfterZone] Wrote {os.path.join('temp', os.path.basename(marker_path))}")
         print("            While that file exists AfterZone changes nothing: close "
               "this window")
@@ -6505,13 +5302,6 @@ def main():
             av1_path = run_condor(job, state, tools_dir, root_dir)
             final = tag_and_mux(job, av1_path, tools_dir, temp_dir,
                                 video_output_dir)
-        elif job.is_lqtc:
-            apply_lqtc_plan(job, plan, state)
-            update_marker(marker_path, stage=MARKER_STAGE_ENCODING)
-            av1_path = run_lqtc(job, state, tools_dir)
-            final = tag_and_mux(job, av1_path, tools_dir, temp_dir,
-                                video_output_dir)
-            restore_lqtc_workdir(job, state["scene_path"])
         else:
             apply_plan(job, plan, state["done_data"])
             update_marker(marker_path, stage=MARKER_STAGE_ENCODING)
@@ -6530,6 +5320,27 @@ def main():
               f"{os.path.join(job.hash_dir, 'afterzone-backup')}")
         print("Delete that folder once you are happy with the result.")
         hr()
+
+    # Files before the 'Start over' prompt that had a zones file but no plan
+    # (no usable lines, nothing overlapping). Start over covers them as well.
+    for job in revisit:
+        hr()
+        print(f"{BOLD}{os.path.basename(job.source)}{RESET}")
+        hr()
+        marker_path, marker = find_marker(temp_dir, job.stem)
+        if marker and not rollback_interrupted_encode(job, marker_path, marker):
+            continue
+        state = load_job_state(job)
+        if state is None:
+            continue
+        zones_path = os.path.join(video_input_dir, f"{job.stem}.txt")
+        print(f"Starting over: replacing {zones_path} with a freshly generated "
+              f"zones file.")
+        print()
+        if generate_zones_file(job, state["chunks"], state["total_frames"],
+                               state["fps"], zones_path, video_output_dir,
+                               ffprobe_exe, temp_dir, settings=batch):
+            zones_written.append(zones_path)
 
     if len(zones_written) > 1:
         print()

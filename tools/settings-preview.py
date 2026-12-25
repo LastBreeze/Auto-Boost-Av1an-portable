@@ -256,15 +256,16 @@ def apply_geometry(clip):
             if target_w % 2 != 0:
                 target_w -= 1
             if target_w < clip.width or target_h < clip.height:
-                clip = core.placebo.Resample(clip, target_w, target_h, filter=pl_filter)
+                clip = core.vszip.Resample(clip, target_w, target_h, filter=pl_filter)
     return clip
 
 
-# DENOISE (settings.txt [denoise]). Runs first: the dehalos below work off the
-# denoised clip, so they are not sharpening grain back up.
-{denoise_line}
+# DENOISE, early slot (settings.txt [denoise]). Filled only when a dehalo is on
+# and forcelast is not True: denoising first keeps the dehalo from sharpening
+# the grain.
+{denoise_early}
 
-# DEHALO (settings.txt [dehalo]; always runs after denoise)
+# DEHALO (settings.txt [dehalo]; runs after an early denoise, before deband)
 do_dehalo = {dehalo}
 if do_dehalo:
     from vsdehalo import edge_cleaner
@@ -289,7 +290,7 @@ if do_dehalo:
         edgemask=dehalo_edgemask,
     )
 
-# FINE_DEHALO (settings.txt [fine_dehalo]; the alternative to [dehalo], also after denoise)
+# FINE_DEHALO (settings.txt [fine_dehalo]; the alternative to [dehalo], also after an early denoise, before deband)
 do_fine_dehalo = {fine_dehalo}
 if do_fine_dehalo:
     from vsdehalo import fine_dehalo as _fine_dehalo
@@ -337,9 +338,13 @@ if do_fine_dehalo:
         contra={fd_contra},
     )
 
-# DEBAND (settings.txt [deband]). Last of the four, so it grades the picture
-# the encoder is actually handed.
+# DEBAND (settings.txt [deband]). Runs before a late denoise, so the debander
+# works on the original gradients rather than ones the denoiser has smoothed.
 {deband_line}
+
+# DENOISE, late slot (settings.txt [denoise]). Used when no dehalo is on, or
+# when forcelast=True.
+{denoise_late}
 
 src = apply_geometry(src)
 
@@ -386,6 +391,10 @@ def build_preview_script(dispatch, source_path, settings, crop_values):
     denoise_setting = dispatch.get_script_setting(settings, "denoise_setting", "")
     do_deband = dispatch.setting_is_true(settings, "deband", "False")
     deband_setting = dispatch.get_script_setting(settings, "deband_setting", "")
+    denoise_forcelast = dispatch.setting_is_true(settings, "forcelast", "False")
+    denoise_early, denoise_late = dispatch.split_denoise_line(
+        denoise_setting if do_denoise and denoise_setting else "",
+        do_dehalo or do_fine_dehalo, denoise_forcelast)
 
     dispatch.report_crop_status(crop_mode, crop_top, crop_bottom, crop_left, crop_right)
     dispatch.report_filter_status(
@@ -432,7 +441,8 @@ def build_preview_script(dispatch, source_path, settings, crop_values):
             downscale=str(do_downscale),
             target_res=target_res,
             kernel=kernel,
-            denoise_line=denoise_setting if do_denoise and denoise_setting else "",
+            denoise_early=denoise_early,
+            denoise_late=denoise_late,
             deband_line=deband_setting if do_deband and deband_setting else "",
             dehalo=str(do_dehalo),
             dh_strength=dehalo_args["strength"],
@@ -454,6 +464,7 @@ def build_preview_script(dispatch, source_path, settings, crop_values):
                 f"# Filter state: dehalo={dispatch.dehalo_filter_state(do_dehalo, dehalo_values)}, "
                 f"fine_dehalo={dispatch.fine_dehalo_filter_state(do_fine_dehalo, fine_dehalo_values)}, "
                 f"denoise={do_denoise}, deband={do_deband}"
+                + (", forcelast=True" if denoise_forcelast else "")
             ),
             filter_summary=filter_summary,
             geometry_active=str(bool(geometry_active)),

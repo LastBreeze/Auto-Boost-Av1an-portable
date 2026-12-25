@@ -1,7 +1,11 @@
 Above 5.1=320
-5.1=250
-2.1=160
-2.0=128
+5.1=320
+2.1=250
+2.0=192
 
 #Apply compression to subtitles, this can save hundreds of megabytes for animated signs
 zlib-subtitles=False
+
+#Discard audio tracks that were not encoded (e.g. lossy AC3/AAC/DTS kept as-is).
+#True = only the newly encoded Opus tracks are muxed into the output
+discard-lossy-audio=False

@@ -23,15 +23,14 @@
 ::         source.
 ::
 :: Each source is then moved into the package's originals folder, leaving only
-:: the intermediaries in video-input. That is what makes this usable with LQTC,
-:: which cannot filter at all: filter here first, then point an LQTC .bat at
-:: video-input and it encodes the already-filtered intermediaries.
+:: the intermediaries in video-input, so the next .bat you run encodes the
+:: already-filtered intermediaries.
 ::
 :: THESE FILES ARE LARGE. --qp 0 is mathematically lossless, so a 24 minute
 :: 1080p anime episode can land around 40 GB, and a film proportionally more.
-:: This is an intermediary, not a delivery encode. If you are feeding the av1an
-:: / autoboost .bat files instead of LQTC, turn the filters OFF in settings.txt
-:: afterwards so the AV1 encode is not filtered a second time.
+:: This is an intermediary, not a delivery encode. When you feed it to the av1an
+:: / autoboost .bat files, turn the filters OFF in settings.txt afterwards so
+:: the AV1 encode is not filtered a second time.
 ::
 :: Disk space: the raw .h264 in temp\x264-filter is about the same size as the
 :: finished .mkv, and both exist at once while mkvmerge runs. Keep roughly

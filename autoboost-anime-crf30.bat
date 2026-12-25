@@ -99,7 +99,7 @@ echo Encoding inputs from: video-input
 echo Outputs will go to:   video-output
 echo.
 
-"VapourSynth\python.exe" "tools\dispatch.py" --fork %fork% --arch %ARCH% --denoise %DENOISE% --crf %CRF% --ssimu2 %SSIMU2_TOOL% --ssimu2-cpu-workers %SSIMU2_WORKERS% --resume --fast-speed 8 --final-speed %FINAL_SPEED% --workers %WORKER_COUNT% --fast-params "%FAST_PARAMS%" --final-params "%FINAL_PARAMS%"
+"VapourSynth\python.exe" "tools\dispatch.py" --fork %fork% --arch %ARCH% --denoise %DENOISE% --crf %CRF% --ssimu2 %SSIMU2_TOOL% --ssimu2-cpu-workers %SSIMU2_WORKERS% --resume --fast-speed 10 --final-speed %FINAL_SPEED% --workers %WORKER_COUNT% --fast-params "%FAST_PARAMS%" --final-params "%FINAL_PARAMS%"
 
 echo.
 echo All tasks finished.

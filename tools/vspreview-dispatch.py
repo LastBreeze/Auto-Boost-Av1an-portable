@@ -12,6 +12,7 @@ except Exception:
 
 import os
 import glob
+import re
 import sys
 import subprocess
 import shutil
@@ -25,7 +26,7 @@ import source_filter
 # bundled in VapourSynth\Lib\site-packages - sets AUTOBOOST_PREVIEWER=vsview in
 # its own environment before calling in. All three launchers that go through
 # this module do that: settings-preview.bat, video-input\template-preview.bat
-# and extras\vspreview.bat. The default is left on VSPreview so that anything
+# and extras\vsview.bat. The default is left on VSPreview so that anything
 # calling in without setting the variable keeps the behaviour it had.
 # photon-test.py is not affected either way - it keeps its own launch line and
 # stays on VSPreview.
@@ -161,6 +162,46 @@ def launch_command(vpy_file, python_executable=None):
 VERBOSE_ENV_VAR = "AUTOBOOST_PREVIEW_VERBOSE"
 
 
+# The head of one console log record: an optional timestamp column, then the
+# level. A long message is wrapped over several lines and only this first one
+# carries the level, so a record has to be put back together from the lines
+# under it before it can be relayed whole.
+LOG_RECORD_RE = re.compile(
+    r"^(?:\[\d{2}:\d{2}:\d{2}[.,]\d+\]|\s*)\s*"
+    r"(DEBUG|INFO|WARNING|ERROR|CRITICAL)\s"
+)
+LOGGED_ERROR_LEVELS = ("ERROR", "CRITICAL")
+
+
+def logged_errors(output):
+    """The ERROR and CRITICAL records in held-back previewer output.
+
+    Each one comes back as a single string with its continuation lines attached,
+    so a wrapped message like "Frame render failed with the message: ..." is
+    relayed in full rather than cut off at the console's right margin. Plugin
+    chatter is dropped the same way it is everywhere else here.
+    """
+    records = []
+    current = None
+
+    for line in (output or "").splitlines():
+        match = LOG_RECORD_RE.match(line)
+        if match:
+            current = [line] if match.group(1) in LOGGED_ERROR_LEVELS else None
+            if current is not None:
+                records.append(current)
+        elif current is not None and line.strip() and line[:1].isspace():
+            # A continuation line of the record above, carrying no level itself.
+            # It has to be indented into the message column to count as one, or
+            # the plain lines a previewer prints on its way out - vsengine's
+            # parting "Core is still in use" among them - would be glued onto
+            # the end of the last error as though they were part of it.
+            current.append(line)
+
+    joined = ("\n".join(line.rstrip() for line in record) for record in records)
+    return [record for record in joined if not _is_plugin_noise(record)]
+
+
 def run_preview(vpy_file, cwd=None, python_executable=None):
     """Open one .vpy in the selected previewer, showing its console output only
     if it fails.
@@ -172,10 +213,17 @@ def run_preview(vpy_file, cwd=None, python_executable=None):
     did not work, and printing it under a window that opened fine only teaches
     people to ignore the console - which is where a real failure has to be read.
 
-    So the output is held and thrown away on a clean exit, and printed in full
+    So the chatter is held and thrown away on a clean exit, and printed in full
     when the exit code is non-zero, which is the case where it is the only
     evidence of what went wrong. Set AUTOBOOST_PREVIEW_VERBOSE=1 to let it
     through as it happens instead.
+
+    What a clean exit does not get to swallow is anything the previewer logged at
+    ERROR or CRITICAL. vsview carries on after a frame fails to render - it logs
+    the reason and leaves that output blank - and then exits 0 when the window is
+    closed, so the held-back output was the only copy of the reason and it went
+    in the bin, which is how a broken output came to look like no error at all.
+    Those records are relayed on the way out instead.
 
     Raises subprocess.CalledProcessError on a non-zero exit, after printing, so
     callers keep the error handling they already have.
@@ -197,6 +245,12 @@ def run_preview(vpy_file, cwd=None, python_executable=None):
             print(output)
         raise subprocess.CalledProcessError(result.returncode, command,
                                             output=result.stdout)
+
+    errors = logged_errors(result.stdout)
+    if errors:
+        print(f"{previewer_name()} reported an error while the preview was open:")
+        for record in errors:
+            print(record)
     return 0
 
 
@@ -319,7 +373,7 @@ def index_sources(mkv_files):
 
 def create_vpy_script(mkv_files):
     """Generates the .vpy script content based on found MKV files."""
-
+    
     # 1. Header and Style Definition
     lines = [
         "import vapoursynth as vs",
@@ -336,6 +390,31 @@ def create_vpy_script(mkv_files):
         "    \"10\", \"10\", \"10\",",
         "    \"1\"",
         "])",
+        "",
+        "",
+        "def tag_color(clip):",
+        "    \"\"\"Tag BT.709 on anything the source leaves unspecified.",
+        "",
+        "    A file muxed without colour information comes through with _Matrix,",
+        "    _Transfer and _Primaries all set to 2 (unspecified), and the",
+        "    previewer's YUV to RGB conversion then refuses it with \"no path",
+        "    between colorspaces (2/2/2 => 0/1/1)\" instead of opening. Only the",
+        "    unspecified props are filled in, so a file that does declare its",
+        "    colours keeps them.",
+        "    \"\"\"",
+        "    props = clip.get_frame(0).props",
+        "    fill = {}",
+        "    for name in (\"_Matrix\", \"_Transfer\", \"_Primaries\"):",
+        "        # Missing and 2 (unspecified) are the same thing to the resizer.",
+        "        if int(props.get(name, 2)) == 2:",
+        "            fill[name] = 1  # BT.709",
+        "    # RGB carries no matrix of its own; 1 would be rejected there.",
+        "    if \"_Matrix\" in fill and clip.format.color_family == vs.RGB:",
+        "        fill[\"_Matrix\"] = 0",
+        "    if not fill:",
+        "        return clip",
+        "    return core.std.SetFrameProps(clip, **fill)",
+        "",
         "",
         "clips = []",
         "labels = []"
@@ -354,9 +433,9 @@ def create_vpy_script(mkv_files):
         file_label = os.path.basename(mkv)
 
         source_call = source_filter.plain_source_call(active_source_filter, mkv_path)
-        lines.append(f'clips.append({source_call})')
+        lines.append(f'clips.append(tag_color({source_call}))')
         lines.append(f'labels.append("{file_label}")')
-
+        
     lines.extend([
         "",
         "def black_color(clip):",
@@ -386,35 +465,60 @@ def create_vpy_script(mkv_files):
         "    return core.std.AddBorders(clip, top=top, bottom=pad - top, color=black_color(clip))",
         "",
         "",
-        "widths = set(c.width for c in clips)",
+        "def add_label(clip, text):",
+        "    \"\"\"Burn the filename into the top-left corner.",
         "",
-        "if len(widths) == 1:",
-        "    # Same width, differing heights (e.g. a cropped encode next to the",
-        "    # untouched source): pad with black bars instead of rescaling, so the",
-        "    # pixels line up 1:1 for comparison.",
-        "    target_height = max(c.height for c in clips)",
-        "    clips = [pad_to_height(c, target_height) for c in clips]",
-        "else:",
-        "    # Differing widths: downscale everything to the smallest height",
-        "    min_height = min(c.height for c in clips)",
+        "    core.sub.Subtitle blends its rendered overlay onto the clip with",
+        "    MaskedMerge, and that overlay is always built with _ChromaLocation",
+        "    left (0). MaskedMerge refuses two clips whose chroma location differs,",
+        "    so a source that declares anything else - UHD Blu-ray HEVC commonly",
+        "    tags top-left (2) - fails at frame render with \"clipa and clipb have",
+        "    different chroma locations\" and that output stays blank.",
+        "",
+        "    So the prop is set to left for the Subtitle call only and the clip's",
+        "    own props are copied back over the result, leaving the previewer to",
+        "    upsample chroma with the siting the source actually declared.",
+        "    \"\"\"",
+        "    flat = core.std.SetFrameProps(clip, _ChromaLocation=0)",
+        "    subbed = core.sub.Subtitle(flat, text=[text], style=ass_style)",
+        "    return core.std.CopyFrameProps(subbed, clip)",
+        "",
+        "",
+        "if len(set(c.width for c in clips)) > 1:",
+        "    # Differing widths: scale every clip to the narrowest one, letting the",
+        "    # height follow from its own aspect ratio. Matching on width rather",
+        "    # than on height is what keeps a cropped encode next to its untouched",
+        "    # source comparable: both end up at the same horizontal scale, so the",
+        "    # same detail sits in the same place, and the crop shows up as the",
+        "    # missing rows it is rather than as a sideways squeeze.",
+        "    target_width = min(c.width for c in clips)",
         "    scaled = []",
         "    for clip in clips:",
-        "        if clip.height > min_height:",
-        "            # Calculate new width, maintaining aspect ratio and ensuring mod 2 (even number) for chroma subsampling",
-        "            new_width = round((clip.width * (min_height / clip.height)) / 2) * 2",
-        "            clip = core.resize.Lanczos(clip, width=new_width, height=min_height)",
+        "        if clip.width != target_width:",
+        "            # The height has to stay a multiple of the vertical chroma",
+        "            # subsampling, so round to that rather than to mod 2.",
+        "            mod = 1 << clip.format.subsampling_h",
+        "            new_height = clip.height * (target_width / clip.width)",
+        "            new_height = max(mod, round(new_height / mod) * mod)",
+        "            clip = core.resize.Lanczos(clip, width=target_width, height=new_height)",
         "        scaled.append(clip)",
         "    clips = scaled",
         "",
+        "# Equal widths by now. Pad the shorter clips out with black bars so every",
+        "# output is the same size and switching between them does not move or",
+        "# rescale what is on screen.",
+        "target_height = max(c.height for c in clips)",
+        "clips = [pad_to_height(c, target_height) for c in clips]",
+        "",
         "for i, clip in enumerate(clips):",
         "    # Add the subtitle with the filename",
-        "    clip = core.sub.Subtitle(clip, text=[labels[i]], style=ass_style)",
+        "    clip = add_label(clip, labels[i])",
         "    ",
         "    # Set output. Note: set_output(0) corresponds to pressing '1' in the previewer",
         "    clip.set_output(i)",
         ""
     ])
-
+            
     return vpy_filename, "\n".join(lines)
 
 def main():
@@ -429,7 +533,7 @@ def main():
 
     if not mkv_files:
         print("No .mkv files found in this folder.")
-        print("Please ensure your MKV files are in the 'extras' folder alongside vspreview.bat")
+        print("Please ensure your MKV files are in the 'extras' folder alongside vsview.bat")
         input("Press Enter to exit...")
         return
 
@@ -438,7 +542,7 @@ def main():
 
     # 3. Generate the .vpy script
     vpy_filename, script_content = create_vpy_script(mkv_files)
-
+    
     print(f"Generating script: {vpy_filename} for {len(mkv_files)} file(s)...")
     with open(vpy_filename, "w", encoding="utf-8") as f:
         f.write(script_content)

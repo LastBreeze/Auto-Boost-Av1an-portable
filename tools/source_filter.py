@@ -18,8 +18,6 @@ Consumers:
   * av1an-dispatch.py             (Av1an single pass)
   * condor-dispatch.py            (Condor; reuses av1an-dispatch's .vpy builder)
   * vspreview-dispatch.py         (the comparison preview)
-LQTC does its own decoding with no VapourSynth in the path, so lqtc-dispatch.py
-only reports that the override does not apply to it.
 """
 
 import json
@@ -121,7 +119,7 @@ def write_override(value, base_dir=None):
             "# Written by bat-builder.py (Setup advanced tools > VapourSynth source filter).\n"
             "#\n"
             "# Applies to the .vpy filtering scripts built by Auto-Boost, Av1an single\n"
-            "# pass and Condor. LQTC does its own decoding and ignores this file.\n"
+            "# pass and Condor.\n"
             "#\n"
             "# Valid values: ffms2, bestsource\n"
             "# Delete this file to go back to the built-in default (ffms2).\n"
@@ -292,9 +290,11 @@ def _chunks_json_summary(chunks_json_path):
             continue
         source = chunk.get("input")
         if isinstance(source, dict):
-            vapoursynth = source.get("VapourSynth")
-            if isinstance(vapoursynth, dict) and vapoursynth.get("path"):
-                scripts.add(os.path.basename(str(vapoursynth["path"])).lower())
+            # "Video" is a source handed to av1an directly instead of a .vpy.
+            for kind in ("VapourSynth", "Video"):
+                entry = source.get(kind)
+                if isinstance(entry, dict) and entry.get("path"):
+                    scripts.add(os.path.basename(str(entry["path"])).lower())
         end_frame = chunk.get("end_frame")
         if isinstance(end_frame, int):
             last_frame = max(last_frame, end_frame)

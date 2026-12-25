@@ -208,7 +208,7 @@ def build(source_path, template_text, stamp, output_path, tools):
         return False
 
     command = [
-        str(tools["av1an"]),
+        sys.executable, str(ROOT_DIR / "tools" / "av1an_legacy.py"),
         "-i", str(vpy_file),
         "-e", "x264",
         "--no-defaults",

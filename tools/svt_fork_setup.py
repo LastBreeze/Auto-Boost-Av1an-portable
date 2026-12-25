@@ -6,8 +6,8 @@ import shutil
 # The CPU builds 5fish and essential ship. Each fork names its subfolders
 # differently ("Windows_x86-64_znver2", "Clang 21.1.8 znver2", ...), so an arch
 # maps to the list of needles worth looking for, best match first. AVX-512 lives
-# in the icelake/znver4/znver5 folders. svt-av1-hdr ships an x86-64-v3 build
-# only and ignores this entirely.
+# in the icelake/znver4/znver5 folders. svt-av1-hdr ships x86-64-v3+znver2 and
+# icelake-server+znver5 builds, so znver2 and x86-64-v3 land on the same exe.
 ARCH_SUBFOLDER_NEEDLES = {
     "x86-64-v3": ("x86-64-v3",),
     "znver2": ("znver2",),
@@ -72,8 +72,10 @@ def setup_svt_av1_fork(tools_dir: str | Path, fork: str = "essential", arch=None
     Fork folders are matched dynamically by name; they only need to contain
     '5fish', 'essential', 'hdr', or 'custom'. 5fish/essential pick the CPU build
     named by arch ('x86-64-v3', 'znver2' or 'avx512'), falling back to x86-64-v3
-    when that fork has no such build. hdr always uses x86-64-v3.
-    Essential also copies ffms2.dll when present.
+    when that fork has no such build. hdr has x86-64-v3+znver2 and avx512 builds.
+    Essential also copies ffms2.dll when present (older builds only;
+    v4.3.1+ ships x86-64-v3+znver2, znver2 and icelake-server+znver5 builds
+    with FFMS2 built in).
 
     arch='avx512' is downgraded to x86-64-v3 on a CPU without AVX-512, so a .bat
     generated on an AVX-512 machine still runs on one without it.
@@ -93,6 +95,8 @@ def setup_svt_av1_fork(tools_dir: str | Path, fork: str = "essential", arch=None
         match_key = "essential"
     elif fork_key in ("svt-av1-hdr", "hdr"):
         match_key = "hdr"
+    elif fork_key in ("svt-av1-tritium", "tritium"):
+        match_key = "tritium"
     elif fork_key in ("5fish", "svt-av1-psy", "psy"):
         match_key = "5fish"
     else:
@@ -127,12 +131,11 @@ def setup_svt_av1_fork(tools_dir: str | Path, fork: str = "essential", arch=None
     target_dir = fork_parent
 
     if subfolders:
-        if match_key == "hdr":
-            if arch_key != DEFAULT_ARCH:
-                log(f"The hdr fork ships an {DEFAULT_ARCH} build only - ignoring arch '{arch_key}'.")
-            wanted = ARCH_SUBFOLDER_NEEDLES[DEFAULT_ARCH]
-        else:
-            wanted = ARCH_SUBFOLDER_NEEDLES[arch_key]
+        wanted = ARCH_SUBFOLDER_NEEDLES[arch_key]
+        # Prefer folders naming only the wanted build: tritium ships both
+        # "..._x86-64-v3+znver2" and "..._znver2", and znver2 means the latter.
+        others = [n for k, ns in ARCH_SUBFOLDER_NEEDLES.items() if k != arch_key for n in ns]
+        subfolders.sort(key=lambda d: sum(n in d.name.lower() for n in others))
         for needle in wanted:
             for sub in subfolders:
                 if needle in sub.name.lower():
@@ -163,7 +166,7 @@ def setup_svt_av1_fork(tools_dir: str | Path, fork: str = "essential", arch=None
     shutil.copy2(exe_src, exe_dest)
     log(f"Copied {exe_src} -> {exe_dest}")
 
-    # Essential needs ffms2.dll beside SvtAv1EncApp.exe.
+    # Older Essential builds need ffms2.dll beside SvtAv1EncApp.exe.
     if match_key == "essential":
         dll_src = _find_first_file(target_dir, "ffms2.dll") or _find_first_file(fork_parent, "ffms2.dll")
         if dll_src:
@@ -171,6 +174,7 @@ def setup_svt_av1_fork(tools_dir: str | Path, fork: str = "essential", arch=None
             shutil.copy2(dll_src, dll_dest)
             log(f"Copied {dll_src} -> {dll_dest}")
         else:
-            log("Warning: essential fork selected but ffms2.dll was not found")
+            # v4.3.1+ builds link FFMS2 statically, so no separate dll ships.
+            log("ffms2.dll not shipped with this build (FFMS2 is built in).")
 
     return True

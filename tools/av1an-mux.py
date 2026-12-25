@@ -141,7 +141,7 @@ def mux_files(only_basename=None):
             f"{base_name}.mkv",
             f"{base_name}-source.mkv"
         ]
-
+        
         source_mkv = None
         for path in possible_sources:
             if os.path.exists(path):
@@ -175,11 +175,11 @@ def mux_files(only_basename=None):
             # Step 1: Remux AV1 to Video-Only MKV (Clean container)
             # UPDATED: Strictly disable audio/subs/chapters to prevent duplicates
             cmd_step1 = [
-                MKVMERGE,
-                "-o", video_only_mkv,
-                "--no-audio",
-                "--no-subtitles",
-                "--no-chapters",
+                MKVMERGE, 
+                "-o", video_only_mkv, 
+                "--no-audio", 
+                "--no-subtitles", 
+                "--no-chapters", 
                 "--no-attachments",
                 "--no-global-tags",
                 av1_file
@@ -194,7 +194,7 @@ def mux_files(only_basename=None):
 
             # Step 3: Merge Video-Only + No-Video to Final
             cmd_step3 = [MKVMERGE, "-o", final_output]
-
+            
             # Apply timestamps to the video track in the final merge
             if is_vfr and os.path.exists(timestamp_file):
                 # We are merging the freshly created video_only_mkv, track ID is likely 0
@@ -214,7 +214,7 @@ def mux_files(only_basename=None):
             for f in [video_only_mkv, no_video_mkv, timestamp_file]:
                 if os.path.exists(f):
                     os.remove(f)
-
+            
             # Delete Intermediate AV1 file if successful
             # Only once there is a real file to replace it with: this is the
             # only copy of the encode, since Av1an no longer leaves another one

@@ -152,7 +152,7 @@ def mux_files(only_basename=None):
         # Check for matching source file
         # Priority 1: Check ../video-input/ (Standard workflow)
         # Priority 2: Check current dir (Fallback)
-
+        
         possible_sources = [
             os.path.join("..", "video-input", f"{base_name}.mkv"),
             os.path.join("..", "video-input", f"{base_name}.mp4"),
@@ -160,7 +160,7 @@ def mux_files(only_basename=None):
             f"{base_name}.mkv",
             f"{base_name}-source.mkv"
         ]
-
+        
         source_mkv = None
         for path in possible_sources:
             if os.path.exists(path):
@@ -212,7 +212,7 @@ def mux_files(only_basename=None):
             # Cleanup Temp Files
             if os.path.exists(temp_mkv): os.remove(temp_mkv)
             if os.path.exists(timestamp_file): os.remove(timestamp_file)
-
+            
             # --- NEW: Delete the intermediate AV1 file if output exists ---
             # Only once there is a real file to replace it with: this is the
             # only copy of the encode, and Av1an no longer keeps another one

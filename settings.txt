@@ -2,6 +2,9 @@
 
 # ntfy for Android or iPhone can receive notifications when encoding is complete
 # ntfy support is optional
+# List as many locations as you like: the first ntfy.txt that actually
+# exists is the one used, so a drive that is not present is just skipped.
+ntfy=c:\ntfy.txt
 ntfy=d:\ntfy.txt
 
 [crop]
@@ -30,7 +33,10 @@ kernel_type=Spline36
 
 [dehalo]
 # Try this first. edge_cleaner is much safer when it comes to damaging lines.
-# Dehalo is applied after denoise. Uses vsdehalo.edge_cleaner.
+# Uses vsdehalo.edge_cleaner.
+# While dehalo is on, denoise runs BEFORE dehalo (and deband): dehaloing a
+# grainy clip sharpens the edges of the grain, leaving the denoiser more to
+# remove. Set forcelast=True under [denoise] to keep denoise last anyway.
 # Options available: True, False
 dehalo=False
 # How hard edges are warped inward, 0-127 (0-123 when dehalo_smode=True)
@@ -48,7 +54,10 @@ dehalo_edgemask=Prewitt
 fine_dehalo=False
 # The other way to dehalo. Only one of [dehalo] and [fine_dehalo] may be on at
 # a time; turning both on is refused before anything is encoded.
-# Also applied after denoise. Uses vsdehalo.fine_dehalo.
+# Uses vsdehalo.fine_dehalo.
+# While fine_dehalo is on, denoise runs BEFORE fine_dehalo (and deband): it
+# would otherwise sharpen the edges of the grain, leaving the denoiser more
+# to remove. Set forcelast=True under [denoise] to keep denoise last anyway.
 # Options available: True, False
 # How far out from an edge halos are looked for, 1-8
 fine_dehalo_rx=2
@@ -75,6 +84,11 @@ denoise=False
 denoise_setting=src = DFTTest().denoise(src, {0.00:0.30, 0.40:0.30, 0.60:0.60, 0.80:1.50, 1.00:2.00}, planes=[0, 1, 2])
 # Live action example (commented out):
 # denoise_setting=src = DFTTest(sigma=0.2).denoise(src)
+# Where denoise sits in the chain. By default it runs after deband, unless
+# dehalo or fine_dehalo is on - then it runs first, before the dehalo.
+# True: always run denoise last (after dehalo and deband), even with a
+# dehalo on. False or blank: default behavior.
+forcelast=
 
 [deband]
 # Options available: True, False
@@ -247,3 +261,10 @@ deband_setting=src = core.placebo.Deband(src, threshold=0.4, planes=1)
 # [denoise]
 # .bat files can overwrite this setting. This is useful for 5fish where a light denoise
 # is ideal due to the 5fish high level of detail retention
+
+[scene detection]
+# Options available: True, False
+# True: use Progressive-Scene-Detection, the previously used scene detection
+# method. It can be more accurate but is slower.
+# False (default): use the faster Scxvid scene detection from vs-muxtools.
+Progressive-Scene-Detection=False

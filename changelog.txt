@@ -1,5 +1,47 @@
 Changelog
 
+v4
+---------------------------------
+• Update vs-zip to 25.0.0 for performance increase in cpu based SSIM2 metrics
+• FFVship Vulkan and vs-hip Vulkan (libvship_VULKAN.dll) replaced by turbo-vship v5.1.2-turbo.1
+• svt-av1-5fish updated to v4.3.261228
+• Denoise now runs after deband. If dehalo or fine_dehalo is on, denoise runs first instead so dehalo
+  doesn't sharpen the grain. New forcelast=True option in settings.txt [denoise] always runs it last.
+• New fork added: SVT-AV1-Tritium.
+• Fixed CPU build selection picking the x86-64-v3+znver2 folder when a pure znver2 build exists.
+• bat-builder: tritium now offers znver2, x86-64-v3 and AVX-512 CPU builds.
+• HDR to SDR tonemapping now supports HLG sources (previously treated as HDR10/PQ), on GPU and CPU.
+• HLG sources that MediaInfo lists as BT.2020 are now recognised as HLG.
+• av1an updated to 1.0.0 (rev 0dc330e), the Condor-based rewrite. 
+• Optimized worker count in bat-builder now uses av1an's own worker benchmark
+• New default scene detection for all workflows and the worker count benchmark: Scxvid with SVT-AV1
+  scene lengths. About twice as fast as the previous method in testing (1080p).
+• New option in settings.txt: Progressive-Scene-Detection=True switches back to the previous scene
+  detection method, which can be potentially more accurate but is slower.
+• bat-builder: new Quality Target option on the first question, replacing condor-builder. Pick an
+  SSIMULACRA2, CVVDP or butteraugli score instead of a CRF. Works with every fork, including tritium.
+• bat-builder: new Auto-Boost-Essential option on the first question. Trix's original Auto-Boost script,
+  optimized for speed and consistency. Works with svt-av1-essential and tritium, SDR encoding only.
+• Quality Target: the grain question now includes auto film grain, same as Av1an Single Pass.
+• Quality Target: a bar graph of the CRF values used is shown in the terminal window after each encode.
+• Quality Target: the target phase runs two presets faster than the final encode
+  (example: FINAL_SPEED=4 gives TQ_SPEED=6). Edit TQ_SPEED in the .bat file to change it.
+• New tonemap benchmark: When tonemap is enabled run a one-time benchmark that encodes a short cut of
+  an HDR video in video-input with vszip (CPU) and vs-placebo. The faster tonemapper is saved to
+  and used for every tonemapped encode on that PC.
+• Tonemapping can now use vszip.Tonemap. New settings.txt option: tonemap_backend=vszip forces it.
+• Downscaling now uses vszip.Resample instead of placebo.Resample: about 3x faster with 6 workers
+  in testing (4K to 1080p), with the same output.
+
+v3.4.7
+---------------------------------
+• Condor bat scripts can now be manually edited to use a faster svt-av1 preset speed for target quality
+  versus the final encode preset speed.
+
+v3.4.6
+---------------------------------
+• Revert to previous svt-av1-5fish build: avoids crash for some settings + CPU architecture combinations.
+
 v3.4.5
 ---------------------------------
 • New advanced tools feature: lossless intermediary mode, offered by both rescale options. The filter
@@ -10,7 +52,7 @@ v3.4.5
 
 v3.4.4
 ---------------------------------
-• Edited more scripts to use explicit folder locations for plugins for compatibility.
+• Edited more scripts to use explicit folder locations for plugins for compatibility. 
 
 v3.4.3
 ---------------------------------
@@ -287,7 +329,7 @@ v1.63
 
 v1.62
 ---------------------------------
-• Add "filter" folder: filters then encodes your source mkv files one by one, automatically.
+• Add "filter" folder: filters then encodes your source mkv files one by one, automatically. 
 
 v1.61
 ---------------------------------
@@ -426,7 +468,7 @@ v1.34 (Experimental)
 v1.33 (Experimental)
 ---------------------------------
 • Improved scene detection logic.
-• Added --photon-noise setting to batch files.
+• Added --photon-noise setting to batch files. 
   - Allows users to customize the value or disable it (set to 0) if they prefer to use --film-grain flags.
 
 v1.32 (Experimental)
@@ -441,5 +483,5 @@ v1.31
 • Updated SVT-AV1 binaries (Credit: Miss Ashenlight for compiling):
   - Added znver2 build (Default): Faster speeds for supported Intel/AMD CPUs.
   - Added x86-64-v3 build: For wider hardware compatibility.
-  - Manual switch available in tools\av1an\5fish-svt-av1-psy_622fb012.
+  - Manual switch available in toolsv1an\5fish-svt-av1-psy_622fb012.
 • Corrected various copy+paste errors in scripts.

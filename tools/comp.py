@@ -93,7 +93,7 @@ trim_dict_end = {}
 
 """
 Actively adjusts a clip's fps to a target. Useful for sources which incorrectly convert 23.976fps to 24fps.
-First input can be the filename, group name, or index of the file.
+First input can be the filename, group name, or index of the file. 
 Second input must be a fraction split into a list. Numerator comes first, denominator comes second.
 Second input can also be the string "set". This will make all other files, if unspecified fps, use the set file's fps.
 
@@ -233,7 +233,7 @@ def FrameInfo(clip: vs.VideoNode,
 def dedupe(clip: vs.VideoNode, framelist: list, framecount: int, diff_thr: int, selected_frames: list = [], seed: int = None, motion: bool = False):
     """
     Selects frames from a list as long as they aren't too close together.
-
+    
     :param framelist:     Detailed list of frames that has to be cut down.
     :param framecount:    Number of frames to select.
     :param seed:          Seed for `random.sample()`.
@@ -250,7 +250,7 @@ def dedupe(clip: vs.VideoNode, framelist: list, framecount: int, diff_thr: int, 
     while (len(selected_frames) - initial_length) < framecount and len(framelist) > 0:
         dupe = False
 
-        #get random frame from framelist with removal. if motion, get first frame
+        #get random frame from framelist with removal. if motion, get first frame     
         if motion:
             rand = framelist.pop(0)
         else:
@@ -266,7 +266,7 @@ def dedupe(clip: vs.VideoNode, framelist: list, framecount: int, diff_thr: int, 
             selected_frames.append(rand)
 
     selected_frames.sort()
-
+    
     return selected_frames
 
 def analyze_stats(clip: vs.VideoNode, collect_motion: bool = True, message: str = "Analyzing video"):
@@ -607,10 +607,10 @@ def evaluate_analyze_clip(analyze_clip, files, files_info):
         printwrap("Determining which file to analyze...\n")
         estimated_times = [estimate_analysis_time(file) for file in files]
         first_file = files[estimated_times.index(min(estimated_times))]
-
+    
     return first_file
 
-def init_clip(file: str, files: list, trim_dict: dict, trim_dict_end: dict, change_fps: dict = {},
+def init_clip(file: str, files: list, trim_dict: dict, trim_dict_end: dict, change_fps: dict = {}, 
               analyze_clip: str = None, files_info: list = None, return_file: bool = False):
     """
     Gets trimmed and fps modified clip from video file.
@@ -759,7 +759,7 @@ def get_suffixes(files_info: list, first_display: bool = False):
 
                         if letter != files_info[highest_file].get('file_name')[pos]:
                             last_diff_pos = pos
-
+                        
                     if last_diff_pos + 1 == len(files_info[highest_file].get('file_name')):
                         diff = filename[highest:]
                     else:
@@ -789,7 +789,7 @@ def str_to_number(string: str):
             return float(string)
     except:
         return string
-
+    
 def extend_clip(clip: vs.VideoNode, frames: list):
     """
     If a clip is shorter than the largest frame that needs to be rendered, extend it.
@@ -820,7 +820,7 @@ def run_comparison():
 
     global first_file
     first_file = None
-    #first file is only determined by analyze_clip if it is called
+    #first file is only determined by analyze_clip if it is called 
 
     supported_extensions = ('.mkv', '.m2ts', '.mp4', '.webm', '.ogm', '.mpg', '.vob', '.iso', '.ts', '.mts', '.mov', '.qv', '.yuv',
                             '.flv', '.avi', '.rm', '.rmvb', '.m2v', '.m4v', '.mp2', '.mpeg', '.mpe', '.mpv', '.wmv', '.avc', '.hevc',
@@ -863,7 +863,7 @@ def run_comparison():
     else:
         collection_name = files_info[0].get('file_name')
         collection_name = re.sub(r"\[.*?\]|\(.*?\}|\{.*?\}|\.[^.]+$", "", collection_name).strip()
-
+    
     #if anime title still isn't found, give it collection name
     if anime_title == "":
         anime_title = collection_name
@@ -886,7 +886,7 @@ def run_comparison():
     if (list(change_fps.values())).count("set") > 0:
         if (list(change_fps.values())).count("set") > 1:
             sys.exit('Error: More than one change_fps file using "set".')
-
+        
         #if "set" is found, get the index of its file, get its fps, and set every other unspecified file to that fps
         findex = list(change_fps.keys())[list(change_fps.values()).index("set")]
         del change_fps[findex]
@@ -931,7 +931,7 @@ def run_comparison():
                 filename = filename[0] + colorama.Fore.CYAN + groupname[:v - 1] + colorama.Fore.YELLOW + filename[1]
                 filename = filename.split(groupname[v:])
                 filename = filename[0] + colorama.Fore.CYAN + groupname[v:] + colorama.Fore.YELLOW + filename[1]
-
+            
             #if suffix is filename but group name found, still highlight
             elif files_info[findex].get("release_group") in groupname:
                 filename = files_info[findex].get("file_name").split(files_info[findex].get("release_group"))
@@ -955,10 +955,10 @@ def run_comparison():
                 printwrap(f"     - Trimmed to end at frame {trim_dict_end.get(findex)}", subsequent_indent="       ")
             elif trim_dict_end.get(findex) < 0:
                 printwrap(f"     - Trimmed to end {trim_dict_end.get(findex) * -1} frame(s) early", subsequent_indent="       ")
-
+            
         if change_fps.get(findex) is not None:
             printwrap(f"     - FPS changed to {change_fps.get(findex)[0]}/{change_fps.get(findex)[1]}", subsequent_indent="       ")
-
+            
     print()
 
     #get version of suffixes that will be used in the rest of the file
@@ -968,8 +968,8 @@ def run_comparison():
     if (upscale and single_res > 0):
         sys.exit("Error: Can't use 'upscale' and 'single_res' functions at the same time.")
 
-
-
+    
+    
     frames = []
 
     #add user specified frames to list
@@ -1197,7 +1197,7 @@ def run_comparison():
                 message = suffix
 
             progress.reset(file_gen_progress, description=message, visible=1)
-
+                
             #get matrix of clip, account for black clips added to the beginning due to negative trim
             if trim_dict.get(findex) is not None and trim_dict.get(findex) < 0:
                 matrix = clip.get_frame(trim_dict.get(findex) * -1).props._Matrix
@@ -1219,7 +1219,7 @@ def run_comparison():
             #if frame_info option selected, print frame info to screen
             if frame_info:
                 clip = FrameInfo(clip, title=suffix)
-
+            
             #generate screens
             if ffmpeg:
                 for frame in frames:
@@ -1270,7 +1270,7 @@ def run_comparison():
         png_files = sorted([f for f in screen_dir.iterdir() if f.suffix.lower() == '.png'])
         if png_files:
             total_size_before = sum(f.stat().st_size for f in png_files)
-
+            
             # Detect CPU threads for parallel execution, using half of available
             oxipng_workers = max(1, psutil.cpu_count(logical=True) // 2)
 
@@ -1284,14 +1284,14 @@ def run_comparison():
 
             with get_progress() as progress:
                 task = progress.add_task(f"Optimizing with oxipng ({oxipng_workers} threads)", total=len(png_files))
-
+                
                 with concurrent.futures.ThreadPoolExecutor(max_workers=oxipng_workers) as executor:
                     futures = [executor.submit(optimize_worker, png_file) for png_file in png_files]
                     for _ in concurrent.futures.as_completed(futures):
                         progress.update(task, advance=1)
 
             total_size_after = sum(f.stat().st_size for f in png_files)
-
+            
             def format_size(size_bytes):
                 return f"{size_bytes / (1024 * 1024):.2f}MB"
 
@@ -1326,14 +1326,14 @@ def run_comparison():
 
             if len(all_image_files) < len(frames) * len(files):
                 sys.exit(f'Error: Number of screenshots in "{screen_dirname}" folder does not match expected value.')
-
+        
         for x in range(0, len(frames)):
             #current_comp is list of image files for this frame
             current_comp = [f for f in all_image_files if f.startswith(str(frames[x]) + " - ")]
 
             #add field for comparison name. after every comparison name there needs to be as many image names as there are comped video files
             fields[f'comparisons[{x}].name'] = str(frames[x])
-
+            
             #iterate over the image files for this frame
             for imageName in current_comp:
                 i = current_comp.index(imageName)
@@ -1496,7 +1496,7 @@ def run_comparison():
                 print(f'Failed to post on webhook! ({type(e).__name__}: {e})')
 
         if url_shortcut:
-            #datetime.datetime.now().strftime("%Y.%m.%d") + " - " +
+            #datetime.datetime.now().strftime("%Y.%m.%d") + " - " + 
             shortcut_path = os.path.join("Comparisons", collection_name + " - " + key + ".url")
 
             if not os.path.exists(os.path.dirname(shortcut_path)):

@@ -1,0 +1,1 @@
+grav1synth inspect my_encode.mkv -o grain_file.txt

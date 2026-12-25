@@ -14,7 +14,11 @@ VS_PLUGINS_DIR = (BASE_DIR / "VapourSynth" / "Lib" / "site-packages"
                   / "vapoursynth" / "plugins")
 if not VS_PLUGINS_DIR.is_dir() and (BASE_DIR / "VapourSynth" / "vs-plugins").is_dir():
     VS_PLUGINS_DIR = BASE_DIR / "VapourSynth" / "vs-plugins"
-VS_HIP_SOURCE_DIR = TOOLS_DIR / "vs-hip"
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+# Vulkan is tools\vs-hip\turbo-vship v5.1.2-turbo.1: installing it copies the
+# whole folder (FFVship.exe, libvship.dll, ffms2.dll, libvship.lib).
+from vship_backends import install_vship, vship_dll_source
 
 TOOL_CHOICES = [
     {
@@ -23,7 +27,7 @@ TOOL_CHOICES = [
         "variant": "nvidia",
         "filter_tool": "vs-hip",
         "kind": "gpu",
-        "dll": "libvship_NVIDIA.dll",
+        "dll": True,
     },
     {
         "label": "vs-hip AMD (GPU/VapourSynth plugin)",
@@ -31,15 +35,15 @@ TOOL_CHOICES = [
         "variant": "amd",
         "filter_tool": "vs-hip",
         "kind": "gpu",
-        "dll": "libvship_AMD.dll",
+        "dll": True,
     },
     {
-        "label": "vs-hip Vulkan (GPU/VapourSynth plugin)",
+        "label": "vs-hip Vulkan / turbo-vship (GPU/VapourSynth plugin)",
         "tool": "vs-hip",
         "variant": "vulkan",
         "filter_tool": "vs-hip",
         "kind": "gpu",
-        "dll": "libvship_VULKAN.dll",
+        "dll": True,
     },
     {
         "label": "FFVship NVIDIA (GPU executable)",
@@ -56,7 +60,7 @@ TOOL_CHOICES = [
         "kind": "gpu",
     },
     {
-        "label": "FFVship Vulkan (GPU executable)",
+        "label": "FFVship Vulkan / turbo-vship (GPU executable)",
         "tool": "ffvship_vulkan",
         "variant": "vulkan",
         "filter_tool": "vs-zip",
@@ -122,21 +126,19 @@ def remove_vship_dlls():
 
 def apply_vship_dll(choice):
     remove_vship_dlls()
-    dll_name = choice.get("dll")
-    if not dll_name:
+    if not choice.get("dll"):
         return True
-    src = VS_HIP_SOURCE_DIR / dll_name
-    dst = VS_PLUGINS_DIR / dll_name
+    src = vship_dll_source(choice["variant"])
     if not src.exists():
         print(f"Warning: {src} was not found. Config will still be written, but the plugin DLL was not copied.")
         return False
-    VS_PLUGINS_DIR.mkdir(parents=True, exist_ok=True)
     try:
-        shutil.copy2(src, dst)
-        print(f"Copied {dll_name} into {VS_PLUGINS_DIR} for {choice['label']}.")
+        install_vship(choice["variant"], VS_PLUGINS_DIR)
+        what = f"all of {src.parent.name}" if choice["variant"] == "vulkan" else src.name
+        print(f"Copied {what} into {VS_PLUGINS_DIR} for {choice['label']}.")
         return True
     except OSError as exc:
-        print(f"Warning: could not copy {dll_name}: {exc}")
+        print(f"Warning: could not copy {src.name}: {exc}")
         return False
 
 
@@ -162,6 +164,7 @@ def save_choice(choice, count):
         variant=choice["variant"],
         streams=streams,
     )
+    load_worker_module().install_condor_libvship(choice["variant"])
     print(f"\nWrote {CONFIG_FILE}")
     print(f"tool={choice['tool']}")
     print(f"filter-tool={choice['filter_tool']}")
@@ -188,16 +191,15 @@ def benchmark_selected(choice):
     encoded_file = None
     try:
         wc.cleanup_temp_files()
-        wc.setup_svt_av1_fork(target_fork="5fish")
         encoded_file = wc.run_fast_pass()
         if not encoded_file:
             raise RuntimeError("Fast pass generation failed; cannot benchmark this tool.")
 
         if choice["tool"] == "vs-hip":
-            fps, count, elapsed = wc.run_gpu_suite(choice["dll"], encoded_file, choice["variant"])
+            fps, count, elapsed = wc.run_gpu_suite(choice["variant"], encoded_file)
             count_name = "streams"
         elif choice["tool"].startswith("ffvship"):
-            # GPU_BACKENDS maps variant -> (vs-hip DLL, FFVship exe), so the exe
+            # GPU_BACKENDS maps variant -> (vs-hip DLL path, FFVship exe), so the exe
             # paths stay defined in one place alongside the automatic benchmark.
             backend = wc.GPU_BACKENDS.get(choice["variant"])
             if not backend:

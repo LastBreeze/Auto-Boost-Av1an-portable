@@ -38,6 +38,9 @@ import subprocess
 import time
 import shutil
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import scene_method
+
 DISPLAY_USERNAME = "av1enjoyer"
 _WINDOWS_USER_PATH_RE = re.compile(
     r"([\\/]+users[\\/]+)[A-Za-z0-9._-]+",
@@ -82,7 +85,17 @@ TOOLS_DIR = os.path.join(BASE_DIR, "tools")
 # portable copy first even when workercount.py is launched standalone.)
 _PORTABLE_AV1AN = os.path.join(TOOLS_DIR, "av1an", "av1an.exe")
 AV1AN_PATH = _PORTABLE_AV1AN if os.path.exists(_PORTABLE_AV1AN) else "av1an"
+# av1an 1.0 (Condor) dropped the one-line command; av1an_legacy.py runs the
+# same arguments through it.
+AV1AN_LEGACY = os.path.join(TOOLS_DIR, "av1an_legacy.py")
+AV1AN_DIR = os.path.dirname(_PORTABLE_AV1AN)   # holds av1an.exe, x264.exe, ffmpeg.exe -
+                                                # Progressive-Scene-Detection.py invokes
+                                                # both by bare name, relying on PATH
 MKVMERGE_EXE = os.path.join(TOOLS_DIR, "MKVToolNix", "mkvmerge.exe")
+# The detector the real encode uses, chosen at the bottom of settings.txt.
+SCENE_DETECT_SCRIPT = scene_method.script_path(scene_method.read_method())
+SCENE_DETECT_NAME = os.path.basename(SCENE_DETECT_SCRIPT)
+SCENE_DETECT_PY_TIMEOUT = 1800   # generous cap for a 90s sample
 VIDEO_INPUT_DIR = os.path.join(BASE_DIR, "video-input")
 SAMPLE_FILE = os.path.join(TOOLS_DIR, "sample.mkv")                  # legacy fallback
 BENCH_SAMPLE_FILE = os.path.join(TOOLS_DIR, "benchmark-sample.mkv")  # created from video-input
@@ -329,9 +342,9 @@ if do_tonemap:
         src = src.resize.Bicubic(format=vs.YUV420P16)
     src = src.std.SetFrameProps(_Matrix=1, _Transfer=1, _Primaries=1)
 
-# Optional settings.txt denoise/deband hooks
-{denoise_line}
+# Optional settings.txt deband/denoise hooks (deband first, then denoise)
 {deband_line}
+{denoise_line}
 
 # DOWNSCALE
 should_downscale = {downscale}
@@ -372,7 +385,7 @@ if should_downscale:
         if target_w % 2 != 0:
             target_w -= 1
         if target_w < src.width or target_h < src.height:
-            src = core.placebo.Resample(src, target_w, target_h, filter=pl_filter)
+            src = core.vszip.Resample(src, target_w, target_h, filter=pl_filter)
 
 # Finalize (Sets 10-bit output)
 final = finalize_clip(src)
@@ -629,11 +642,13 @@ def parse_lp(params):
 # mistaken for encode throughput. The real encode progress line is the one
 # that contains the chunk counter, e.g. "[1/8 Chunks]".
 SCENE_TEXT_RE = re.compile(r"scene\s*detection", re.IGNORECASE)
-CHUNK_TEXT_RE = re.compile(r"chunk", re.IGNORECASE)
+# av1an 1.0 (Condor) prints "Encoding 55% | 359/655 frames | ... | 71.69 fps |"
+# instead, so its encode line is recognized by the leading "Encoding NN%".
+CHUNK_TEXT_RE = re.compile(r"chunk|\bEncoding\s+\d+(?:\.\d+)?%", re.IGNORECASE)
 # av1an dumps the failed encoder's output with "stdout:"/"stderr:" sections
 # when a worker crashes. Any of these markers on screen = a crashed run.
 CRASH_TEXT_RE = re.compile(
-    r"encoder crashed|Encoder failed|shutting down worker|\bstderr:",
+    r"encoder crashed|Encoder failed|shutting down worker|\bstderr:|^\s*Error:",
     re.IGNORECASE)
 
 
@@ -1082,7 +1097,7 @@ def measure_encode_fps(input_path, encoder_params, workers, scenes_file, first_c
             pass
 
     cmd = [
-        AV1AN_PATH,
+        sys.executable, AV1AN_LEGACY,
         "-i", str(input_path),
         "-y",
         "--workers", str(workers),
@@ -1416,121 +1431,205 @@ def sweet_spot_search(measure_fn, start, hard_max, budget=SEARCH_BUDGET,
     return min(contenders), results
 
 
-def run_benchmark(input_path, encoder_params):
-    """Find the encode worker sweet spot for the given input and params."""
-    cpu_threads = os.cpu_count() or 1
-    physical_cores = psutil.cpu_count(logical=False) or max(1, cpu_threads // 2)
-    total_ram = psutil.virtual_memory().total
-    lp = parse_lp(encoder_params)
-    start = max(1, min(cpu_threads, physical_cores // max(1, lp)))
+def _scene_detection_env():
+    """Environment for the scene detection subprocess.
 
-    os.makedirs(BENCH_TEMP_DIR, exist_ok=True)
-    scenes_file = os.path.join(BENCH_TEMP_DIR, "bench_scenes.json")
-    # A scenes file left over from a previous run/video would pre-open the
-    # scene-detection gate while av1an actually re-detects (frame counts
-    # won't match), letting scene-detection activity leak into measurements.
-    # Delete it: exactly one fresh detection pass per benchmark run.
+    Mirrors dispatch.py's scene_detection_env(): unbuffered output so its
+    progress lines aren't stuck in a pipe buffer. Progressive-Scene-Detection.py also invokes
+    av1an and x264 by bare name (relying on PATH), so tools\\av1an is
+    prepended too - the launching .bat already puts it on PATH, but
+    workercount.py can also be run standalone, and this keeps the call
+    correct either way.
+    """
+    env = os.environ.copy()
+    env["PYTHONUNBUFFERED"] = "1"
+    extra = [d for d in (AV1AN_DIR, os.path.dirname(MKVMERGE_EXE)) if os.path.isdir(d)]
+    if extra:
+        env["PATH"] = os.pathsep.join(extra) + os.pathsep + env.get("PATH", "")
+    return env
+
+
+def run_scene_detection(source_path, scenes_file):
+    """Generate the benchmark's scenes file with the package's scene detector -
+    the SAME scene detector the real dispatch pipeline uses (see
+    tools/dispatch.py, which runs it on the raw source and hands the
+    resulting JSON to av1an via --scenes). Doing the same here means av1an
+    loads this file directly for every candidate instead of running its own
+    one-time scene-detection pass, so the benchmark measures only real
+    SVT-AV1 encode throughput and the scene cuts match what the actual
+    encode will use.
+
+    `source_path` must be a real, seekable media file (mkv/mp4/m2ts) that
+    the detector can open itself via ffms2/BestSource -
+    never a .vpy script - which is why this is always pointed at
+    benchmark-sample.mkv (the --no-audio mkvmerge cut), not the filtered
+    VapourSynth script built for the actual encode candidates.
+
+    Returns True on success. On any failure this prints a warning and
+    returns False; the caller leaves `scenes_file` absent/invalid, and
+    measure_encode_fps's existing gate transparently falls back to letting
+    av1an detect scenes itself on the first candidate, exactly as before."""
+    if not os.path.exists(SCENE_DETECT_SCRIPT):
+        print(f"   ! tools\\{SCENE_DETECT_NAME} not found - falling back to "
+              "av1an's own scene detection for this benchmark.", file=sys.stderr)
+        return False
+
     try:
         os.remove(scenes_file)
     except OSError:
         pass
 
-    print(f"\nFinding the worker-count sweet spot on {os.path.basename(str(input_path))}", file=sys.stderr)
+    scene_temp_dir = os.path.join(BENCH_TEMP_DIR, "scene_detect")
+    shutil.rmtree(scene_temp_dir, ignore_errors=True)
+
+    cmd = [
+        sys.executable, SCENE_DETECT_SCRIPT,
+        "-i", str(source_path),
+        "-o", scenes_file,
+        "--temp", scene_temp_dir,
+    ]
+    print(f"\nRunning {SCENE_DETECT_NAME} on "
+          f"{os.path.basename(str(source_path))}...", file=sys.stderr)
+    try:
+        subprocess.run(cmd, cwd=BASE_DIR, env=_scene_detection_env(),
+                        timeout=SCENE_DETECT_PY_TIMEOUT, check=True)
+    except FileNotFoundError:
+        print(f"   ! Could not launch {SCENE_DETECT_NAME} - falling back to "
+              "av1an's own scene detection for this benchmark.", file=sys.stderr)
+        return False
+    except subprocess.CalledProcessError as e:
+        print(f"   ! {SCENE_DETECT_NAME} failed (exit {e.returncode}) - "
+              f"falling back to av1an's own scene detection for this benchmark.",
+              file=sys.stderr)
+        return False
+    except subprocess.TimeoutExpired:
+        print(f"   ! {SCENE_DETECT_NAME} timed out - falling back to av1an's "
+              "own scene detection for this benchmark.", file=sys.stderr)
+        return False
+    finally:
+        shutil.rmtree(scene_temp_dir, ignore_errors=True)
+
+    try:
+        ok = os.path.getsize(scenes_file) > 0
+        if ok:
+            with open(scenes_file, "r", encoding="utf-8", errors="replace") as f:
+                json.load(f)
+    except (OSError, ValueError):
+        ok = False
+    if not ok:
+        print(f"   ! {SCENE_DETECT_NAME} did not produce a usable scenes "
+              "file - falling back to av1an's own scene detection for this "
+              "benchmark.", file=sys.stderr)
+        try:
+            os.remove(scenes_file)
+        except OSError:
+            pass
+        return False
+
+    print("   Scenes file ready - av1an will load it directly for every worker-count "
+          "candidate.", file=sys.stderr)
+    return True
+
+
+def run_benchmark(input_path, encoder_params, scene_source_path=None):
+    """Find the encode worker count with av1an's own built-in benchmark.
+
+    Runs av1an_legacy.py with --workers auto on the benchmark input: av1an
+    encodes the test clip with 1 worker, then 2, 3 and so on, and stops once
+    adding another worker no longer makes it faster (the same benchmark the
+    dispatchers use when a .bat's worker count is auto). av1an_legacy.py
+    writes the chosen count to the file named by AV1AN_WORKERS_REPORT before
+    the real encode starts; as soon as it appears, av1an is stopped - only
+    the number is needed, not the encode.
+
+    `scene_source_path` is the real media file the scene detector
+    scans to build the scenes file (defaults to `input_path`, which is only
+    correct when `input_path` is itself a real media file). Returns the
+    worker count, or 1 if the benchmark failed."""
+    cpu_threads = os.cpu_count() or 1
+    physical_cores = psutil.cpu_count(logical=False) or max(1, cpu_threads // 2)
+    total_ram = psutil.virtual_memory().total
+
+    shutil.rmtree(BENCH_TEMP_DIR, ignore_errors=True)
+    os.makedirs(BENCH_TEMP_DIR, exist_ok=True)
+    scenes_file = os.path.join(BENCH_TEMP_DIR, "bench_scenes.json")
+    av1an_temp = os.path.join(BENCH_TEMP_DIR, "av1an")
+    report = os.path.join(BENCH_TEMP_DIR, "av1an-workers-report.txt")
+    if os.path.exists(TEST_OUTPUT_FILE):
+        try:
+            os.remove(TEST_OUTPUT_FILE)
+        except OSError:
+            pass
+
+    print(f"\nFinding the best worker count on {os.path.basename(str(input_path))} "
+          f"with av1an's built-in benchmark", file=sys.stderr)
     print(f"Encoder params: {encoder_params.strip()}", file=sys.stderr)
-    print(f"CPU: {physical_cores} cores / {cpu_threads} threads (--lp {lp}) | "
-          f"starting at {start} workers", file=sys.stderr)
-    print("Each candidate runs av1an with its normal output visible and is "
-          f"stopped once av1an's fps readout settles (varies <= {FPS_SETTLE_DELTA} fps "
-          f"over {FPS_SETTLE_SPAN:.0f}s), followed by a {COOLDOWN_BETWEEN_TESTS}s "
-          "cooldown. av1an's one-time scene detection runs first and is NOT "
-          "measured: the benchmark waits for it to finish (watching for 'Scene "
-          "detection' in av1an's output), lets the scenes file save to the temp "
-          "folder, and only then measures the SVT-AV1 encode.", file=sys.stderr)
 
-    # Pre-flight: if the system is ALREADY under memory pressure, warn - the
-    # live guard will keep everything safe, but results will skew low.
-    vm0 = psutil.virtual_memory()
-    if vm0.percent >= 80:
-        print(f"   ! System RAM is already {vm0.percent:.0f}% used before the "
-              f"benchmark starts. Close other programs for a representative "
-              f"result; the benchmark will protect the system either way.", file=sys.stderr)
+    # Same scene detector the real encode uses, so av1an doesn't run its own.
+    run_scene_detection(scene_source_path or input_path, scenes_file)
 
-    state = {"first": True, "per_worker_rss": 0, "ram_cap": None}
-    ram_limited = []
+    cmd = [
+        sys.executable, AV1AN_LEGACY,
+        "-i", str(input_path),
+        "-y",
+        "--workers", "auto",
+        "-e", "svt-av1",
+        "-m", "bestsource",
+        "--temp", av1an_temp,
+        "-o", TEST_OUTPUT_FILE,
+        "-v", " " + encoder_params.strip(),
+    ]
+    try:
+        with open(scenes_file, "r", encoding="utf-8") as f:
+            json.load(f)
+        cmd[cmd.index("--temp"):cmd.index("--temp")] = ["--scenes", scenes_file]
+    except (OSError, ValueError):
+        pass  # av1an detects scenes itself
 
-    def mark_unsafe(w):
-        ram_limited.append(w)
-        state["ram_cap"] = w if state["ram_cap"] is None else min(state["ram_cap"], w)
+    env = os.environ.copy()
+    env["AV1AN_WORKERS_REPORT"] = report
 
-    def measure(w):
-        # Hard cap: once any count has tripped the RAM guard, everything at or
-        # above it is refused outright.
-        if state["ram_cap"] is not None and w >= state["ram_cap"]:
-            print(f"   ! {w} workers is at/above the RAM-unsafe count "
-                  f"({state['ram_cap']}) - not testing.", file=sys.stderr)
-            return 0.0
+    def read_report():
+        try:
+            with open(report, "r", encoding="utf-8") as f:
+                value = f.read().strip()
+        except OSError:
+            return None
+        return int(value) if value.isdigit() and int(value) > 0 else None
 
-        # Prospective skip: using the per-worker RSS learned from completed
-        # candidates, don't even LAUNCH counts that are clearly hopeless
-        # (borderline ones still run under the live kill-switch).
-        if state["per_worker_rss"] > 0:
-            vm = psutil.virtual_memory()
-            projected_available = vm.available - state["per_worker_rss"] * w
-            if projected_available < RAM_ABORT_MIN_AVAILABLE_MB * 1024 * 1024 * 0.5:
-                print(f"   ! {w} workers is projected to need ~"
-                      f"{(state['per_worker_rss'] * w) // (1024**2)} MB "
-                      f"(only {vm.available // (1024**2)} MB free) - not launching.",
-                      file=sys.stderr)
-                mark_unsafe(w)
-                return 0.0
-
-        fps, rss_peak, ram_aborted = measure_encode_fps(
-            input_path, encoder_params, w, scenes_file, state["first"])
-        state["first"] = False
-
-        # Cooldown after every launched test so clocks/thermals recover before
-        # the next candidate (skipped tests don't need one).
-        print(f"   Cooling down {COOLDOWN_BETWEEN_TESTS}s...", file=sys.stderr)
-        time.sleep(COOLDOWN_BETWEEN_TESTS)
-        # After the cooldown, silently kill any SvtAv1EncApp.exe still
-        # running so nothing bleeds CPU into the next candidate's numbers.
+    best = None
+    proc = subprocess.Popen(cmd, cwd=BASE_DIR, env=env)
+    try:
+        while True:
+            best = read_report()
+            if best is not None:
+                # Benchmark done: av1an is starting the real encode. Stop it.
+                kill_process_tree(proc.pid)
+                break
+            if proc.poll() is not None:
+                best = read_report()
+                break
+            time.sleep(1)
+    finally:
+        if proc.poll() is None:
+            kill_process_tree(proc.pid)
+        try:
+            proc.wait(timeout=10)
+        except Exception:
+            pass
         kill_svt_stragglers()
-
-        if not ram_aborted and rss_peak > 0:
-            state["per_worker_rss"] = max(state["per_worker_rss"], rss_peak // max(1, w))
-
-        if ram_aborted:
-            print(f"   ! {w} workers marked unsafe - steering the search "
-                  f"toward fewer workers.", file=sys.stderr)
-            mark_unsafe(w)
-            return 0.0
-        if rss_peak > total_ram * RAM_HEADROOM:
-            print(f"   ! {w} workers pushed RAM to {rss_peak // (1024**2)} MB "
-                  f"(>{int(RAM_HEADROOM * 100)}% of system RAM) - rejected.", file=sys.stderr)
-            mark_unsafe(w)
-            return 0.0
-        return fps
-
-    best, results = sweet_spot_search(measure, start, cpu_threads)
 
     print("\n------------------------------------------------")
     print(f"   - Total System RAM: {total_ram // (1024**2)} MB")
     print(f"   - CPU: {physical_cores} cores / {cpu_threads} threads")
-    for w in sorted(results):
-        marker = "  <-- sweet spot" if w == best else ""
-        fps_str = f"{results[w]:.2f} fps" if results[w] > 0 else "failed/unsafe"
-        print(f"   - {w} workers: {fps_str}{marker}")
-    if ram_limited:
-        print(f"   - RAM-limited counts (unsafe on this system): {sorted(set(ram_limited))}")
     if best is None:
         best = 1
-        print("   - WARNING: No candidate produced throughput (all benchmarks "
-              "failed). Falling back to 1 worker (safe default; --lp 3 is "
-              "dropped by the dispatcher at 1 worker).")
+        print("   - WARNING: av1an's worker benchmark did not report a count. "
+              "Falling back to 1 worker (safe default; --lp 3 is dropped by "
+              "the dispatcher at 1 worker).")
     else:
-        print(f"   - Calculated Optimal Workers: {best}")
+        print(f"   - av1an selected: {best} workers")
     print("------------------------------------------------")
-
     return best
 
 
@@ -1727,7 +1826,7 @@ def run_optimize_mode(bat_arg=None):
     # dispatcher's "--workers" call fails the whole encode. 1 worker is the
     # guaranteed-safe fallback (dispatchers drop --lp 3 for workers=1).
     try:
-        workers = run_benchmark(input_path, encoder_params)
+        workers = run_benchmark(input_path, encoder_params, scene_source_path=source_path)
     except Exception as e:
         workers = 1
         print(f"\n   ! Benchmark aborted unexpectedly ({type(e).__name__}: {e}).",

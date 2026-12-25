@@ -639,7 +639,7 @@ def main():
         print(f"{BLUE}    {originals_dir}{RESET}")
         print("")
         print(f"{BLUE}video-input now holds only the {OUTPUT_SUFFIX}.mkv intermediaries, which are{RESET}")
-        print(f"{BLUE}already filtered and are what your LQTC .bat should encode.{RESET}")
+        print(f"{BLUE}already filtered and are what your next .bat should encode.{RESET}")
     print("=" * 80)
     return 1 if failed else 0
 

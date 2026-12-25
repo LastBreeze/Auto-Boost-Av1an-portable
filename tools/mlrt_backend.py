@@ -14,8 +14,12 @@ the rescale is:
   TensorRT-RTX ships with this package too. NVIDIA RTX only, 20-series and
                newer. About 250 MB installed. "The TensorRT-RTX files" below is
                what it is made of.
-  MIGraphX     AMD only. Faster than DirectML, 385 MB installed, and the one
-               backend here that is still fetched on demand.
+
+AMD cards use DirectML. MIGraphX used to be offered as a download, but the only
+Windows builds vs-mlrt publishes (v15.16 up to v16.4.test1) are VapourSynth API
+3 plugins, which VapourSynth R82 refuses to load, and the API 4 build on PyPI
+(vapoursynth-mlrt-migx) is Linux only. Its download entry was removed for that
+reason; add one back to BACKENDS if a Windows API 4 build appears.
 
 How much TensorRT-RTX is worth depends entirely on the model. On an RTX 5060,
 rescaling a 1500x844 descale of a 1080p source, measured over the rescale alone:
@@ -28,11 +32,11 @@ masks and the downscale are - so the choice barely shows. R8F64 is where the
 backend does the work, and where the download pays for itself. A full filter
 chain with a dehalo in it moves both numbers down together.
 
-MIGraphX comes from the vs-mlrt release this package is pinned to, with curl and
-the 7z.exe in the VapourSynth folder, and is unpacked into VapourSynth\\vs-plugins.
-Pinning matters: the plugin DLLs and the runtime folders that go with them are
-versioned together, and mixing releases is what produces "unable to load" errors
-that look like a broken install.
+A backend in BACKENDS below comes from the vs-mlrt release this package is
+pinned to, with curl and the 7z.exe in the VapourSynth folder. None is listed at
+the moment. Pinning matters: the plugin DLLs and the runtime folders that go
+with them are versioned together, and mixing releases is what produces "unable
+to load" errors that look like a broken install.
 
 Full TensorRT is deliberately not one of the choices. It is the faster of the two
 NVIDIA paths, but it wants vsmlrt-cuda for the plugin (2.6 GB to download, 3.5 GB
@@ -51,36 +55,35 @@ extracted alongside the DLL.
 
 Four things have to be in place, and all four ship with the package:
 
-    Lib\\site-packages\\vapoursynth\\plugins\\vstrt_rtx.dll
-        the plugin, out of VSTRT-RTX-Windows-x64 in the pinned vs-mlrt release.
-    Lib\\site-packages\\vapoursynth\\plugins\\vsmlrt-cuda\\
-        tensorrt_rtx_1_4.dll and tensorrt_onnxparser_rtx_1_4.dll, out of
-        NVIDIA's tensorrt_rtx_cu13_libs wheel. vstrt_rtx.dll preloads the first
-        of those by absolute path from its own folder, which is why the runtime
-        sits here instead of in site-packages where the wheel puts it.
-    Lib\\site-packages\\tensorrt_rtx_bindings, tensorrt_rtx, tensorrt_rtx_libs
+    Lib\\site-packages\\vapoursynth\\plugins\\trt_rtx\\vstrt_rtx.dll
+        the plugin, from the vapoursynth-mlrt-trt-rtx wheel (v17.1.1, built
+        for VapourSynth API 4 - the v15.16 DLL this package used to carry is
+        API 3, which VapourSynth R82 refuses to load).
+    Lib\\site-packages\\tensorrt_rtx_libs\\
+        tensorrt_rtx_1_8.dll and tensorrt_onnxparser_rtx_1_8.dll, NVIDIA's
+        tensorrt_rtx_cu13_libs wheel left exactly as pip installs it. The v17
+        plugin loads the runtime from ..\\..\\..\\tensorrt_rtx_libs relative to
+        its own folder, so the one copy serves both the plugin and the Python
+        bindings. (v15.16 insisted on a vsmlrt-cuda folder beside the plugin,
+        which is why older copies of this package moved the DLLs there.)
+    Lib\\site-packages\\tensorrt_rtx_bindings, tensorrt_rtx
         the Python side. vs-jetpack 2 builds the engine through the tensorrt_rtx
         module rather than through trtexec, so the bindings are not optional.
-        tensorrt_rtx and tensorrt_rtx_libs are two short files written by hand:
-        NVIDIA publishes the first only as an sdist that pip would have to
-        build, and the second is what loads the runtime out of vsmlrt-cuda
-        instead of keeping a second 200 MB copy of it.
+        tensorrt_rtx is a short file written by hand: NVIDIA publishes it only
+        as an sdist that pip would have to build.
     Lib\\site-packages\\cuda
         cuda-core, with cuda-bindings and cuda-pathfinder under it, which
         vsscale uses to select the CUDA device before it builds an engine.
 
 The versions are tied together: the plugin reports the TensorRT-RTX version it
-was built against - 1.4.0 for v15.16 - and vsscale refuses to run if the Python
+was built against - 1.8.2 for v17.1.1 - and vsscale refuses to run if the Python
 bindings do not match it to the patch number. To rebuild the set, run this from
 the VapourSynth folder
 
     python.exe -m pip install --no-deps --extra-index-url https://pypi.nvidia.com
-        tensorrt_rtx_cu13_bindings==1.4.0.76 tensorrt_rtx_cu13_libs==1.4.0.76
+        vapoursynth-mlrt-trt-rtx==17.1.1
+        tensorrt_rtx_cu13_bindings==1.8.2.18 tensorrt_rtx_cu13_libs==1.8.2.18
     python.exe -m pip install cuda-core cuda-bindings
-
-then move the two DLLs out of site-packages\\tensorrt_rtx_libs into the
-plugins\\vsmlrt-cuda folder above, leaving that package's hand-written
-__init__.py in place.
 
 Two things moved in vs-jetpack 2 and are no longer this file's business. The
 ArtCNN ONNX models used to sit in vs-plugins\\models; vsscale now resolves them
@@ -216,24 +219,10 @@ class Backend:
 # NVIDIA is not in here. TensorRT-RTX is small enough to ship, so it is already
 # in the package rather than something to fetch - tensorrt_rtx_installed() is
 # the NVIDIA question now.
-BACKENDS = {
-    "amd": Backend(
-        key="amd",
-        title="AMD (MIGraphX)",
-        hardware="AMD Radeon with ROCm/HIP support",
-        backend_call="Backend.MIGX(fp16=True)",
-        assets=[
-            ("vsmlrt-hip.v15.16.7z", 67621170),
-            ("VSMIGX-Windows-x64.v15.16.7z", 130464),
-        ],
-        markers=["vsmigx.dll", "vsmlrt-hip"],
-        installed_bytes=403595328,
-        notes=(
-            "MIGraphX compiles the model for your GPU on the first rescale, "
-            "which takes a minute or two and is cached afterwards."
-        ),
-    ),
-}
+#
+# Empty since AMD MIGraphX was removed: no vs-mlrt release has a Windows build
+# of it that VapourSynth R82 will load (see the top of this file).
+BACKENDS = {}
 
 
 def human_size(num_bytes):
@@ -324,15 +313,19 @@ def tensorrt_rtx_installed():
     failed to load", and without the Python bindings or cuda-core the rescale
     gets as far as building an engine before it stops.
 
-    The runtime lives in the vsmlrt-cuda folder beside the plugin - see "The
-    TensorRT-RTX files" at the top of this file for why it is not left where
-    NVIDIA's wheel puts it.
+    The runtime lives in site-packages\\tensorrt_rtx_libs, where NVIDIA's wheel
+    puts it and where the v17 plugin looks - see "The TensorRT-RTX files" at
+    the top of this file. Any tensorrt_rtx_1_*.dll counts, so a later runtime
+    does not read as missing; the plugin itself reports a version mismatch.
     """
     if not find_plugin_file("vstrt_rtx.dll"):
         return False
-    if not find_plugin_file("tensorrt_rtx_1_4.dll"):
-        return False
     site_packages = os.path.join(vapoursynth_dir(), "Lib", "site-packages")
+    runtime_dir = os.path.join(site_packages, "tensorrt_rtx_libs")
+    if not (os.path.isdir(runtime_dir) and any(
+            name.lower().startswith("tensorrt_rtx_1_") and name.lower().endswith(".dll")
+            for name in os.listdir(runtime_dir))):
+        return False
     return all(os.path.isdir(os.path.join(site_packages, package)) for package in
                ("tensorrt_rtx", "tensorrt_rtx_bindings", "tensorrt_rtx_libs",
                 os.path.join("cuda", "core")))

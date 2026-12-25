@@ -6,15 +6,13 @@
 :: chunk from that finished encode. Run it after the normal encode, once you
 :: know which scenes you want different settings for.
 ::
-:: All three encoders in this package are supported. Which one made an encode is
+:: Both encoders in this package are supported. Which one made an encode is
 :: read off the working folder it left behind, so there is nothing to set here:
 ::
 ::   av1an   temp\<name>\.<hash>\chunks.json  (+ done.json, encode\NNNNN.ivf)
 ::           left by the av1an-*.bat and autoboost-*.bat files
-::   LQTC    temp\.<hash>\cmd.txt             (+ done.txt, encode\NNNN.obu)
-::           left by the lqtc-*.bat files, along with temp\<name>_scd.txt
 ::   Condor  temp\<name>-condor.json          (+ temp\<name>-condor\scenes\NNNNN.ivf)
-::           left by the condor-*.bat files
+::           left by the batbuilder-target-*.bat (Quality Target) files
 ::
 :: Requirements:
 ::   1. The encode already finished and its working folder above still exists
@@ -28,14 +26,10 @@
 :: Result: video-output\<name>-afterzone.mkv
 :: Your original video-output\<name>-output.mkv is left alone.
 ::
-:: On an LQTC encode, the zones go into LQTC's own scene file, and LQTC applies
-:: a scene's parameters on top of the ones the encode was started with - so a
-:: zone line only has to name what it changes, and the 'reset' keyword does not
-:: apply. A zone that sets --crf overrides the quality target search for the
-:: scenes it covers; one that does not sets everything else and lets the search
-:: choose a CRF again. AfterZone re-runs the exact command LQTC recorded in
-:: cmd.txt, because that is the only command LQTC will resume with, so the
-:: build, the worker counts and the quality target all stay as they were.
+:: On an av1an encode, each zone line is the COMPLETE set of encoder settings
+:: for its frames and is passed to av1an exactly as written: nothing is carried
+:: over from the original encode, so keep every flag on the line. AfterZone
+:: warns about any flag the encode used that a line leaves out.
 ::
 :: On a Condor encode, the zones go straight into condor.json's scene array.
 :: Condor has no zones option of its own, so this is the only way to zone one.
@@ -63,9 +57,7 @@
 ::
 :: They are a fallback. AfterZone reads the tag off your finished
 :: video-output\<name>-output.mkv first and copies that, because it already
-:: describes the encode these chunks came from. An LQTC result only ever uses
-:: that route - its settings live in its own lqtc-*.bat, not here - so it is
-:: left untagged rather than wrongly tagged when there is nothing to copy.
+:: describes the encode these chunks came from.
 set "av1an_settings=--lineart-psy-bias 3 --texture-psy-bias 3 --hbd-mds 1 --lp 3 --photon-noise 200"
 set "FINAL_SPEED=4"
 set "CRF=30"
@@ -91,9 +83,6 @@ del "tools\bat-used-%~nx0.txt" 2>nul
 type NUL > "tools\bat-used-%~nx0.txt"
 
 :: --- STEP 0B: SET TEMP PATH ---
-:: tools\LQTC is deliberately not on here: an LQTC encode is restarted with the
-:: full path to the build it originally used, which AfterZone.py takes from
-:: cmd.txt.
 set "PATH=%~dp0VapourSynth;%~dp0tools\av1an;%~dp0tools\MKVToolNix;%PATH%"
 
 :: --- STEP 0C: POINT CONDOR AT VAPOURSYNTH ---
@@ -113,10 +102,6 @@ set "VSSCRIPT_PATH=%~dp0VapourSynth\VSScript.dll"
 :: is not the one in that file. Every av1an .bat writes workercount-config.txt
 :: when it first starts, so any av1an encode AfterZone can work on has already
 :: produced one.
-::
-:: An LQTC encode never uses that number at all - its -w and -v are part of the
-:: command AfterZone resumes it with - so benchmarking av1an here would cost an
-:: LQTC user a full sample encode for a value nothing reads.
 
 :: --- STEP 2: AFTERZONE ---
 :: No renaming step here on purpose: the working folder is tied to the input
@@ -144,7 +129,6 @@ pause
 :: and the state files it rewrote, in an afterzone-backup folder inside the
 :: working folder it used:
 ::   temp\<name>\.<hash>\afterzone-backup   (av1an)
-::   temp\.<hash>\afterzone-backup          (LQTC)
 ::   temp\<name>-condor\afterzone-backup    (Condor)
 :: so you can compare results or re-run with different zones. Run cleanup.py
 :: yourself when you are finished:

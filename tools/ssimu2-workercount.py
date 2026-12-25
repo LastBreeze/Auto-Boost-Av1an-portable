@@ -109,10 +109,17 @@ SAMPLE_FILE = TOOLS_DIR / "sample.mkv"
 CONFIG_FILE = TOOLS_DIR / "workercount-ssimu2.txt"
 TEMP_DIR = TOOLS_DIR / "ssimu2_bench_temp"
 
-# FFVship paths
-FFVSHIP_NVIDIA_EXE = TOOLS_DIR / "FFVship" / "FFVship_nvidia" / "FFVship.exe"
-FFVSHIP_AMD_EXE = TOOLS_DIR / "FFVship" / "FFVship_amd" / "FFVship.exe"
-FFVSHIP_VULKAN_EXE = TOOLS_DIR / "FFVship" / "FFVship_Vulkan" / "FFVship.exe"
+# FFVship / vs-hip paths per GPU variant live in tools\vship_backends.py. The
+# Vulkan build is the tools\vs-hip\turbo-vship v5.1.2-turbo.1 folder (FFVship.exe
+# + libvship.dll + ffms2.dll + libvship.lib); it is never modified, and when its
+# libvship.dll is copied anywhere the whole folder's contents go with it.
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+from vship_backends import (
+    FFVSHIP_EXES,
+    VSHIP_DLL_SOURCES,
+    install_vship,
+)
 
 # Updated path: Both scripts are in the tools folder
 AUTO_BOOST_SCRIPT = TOOLS_DIR / "Auto-Boost-Av1an.py"
@@ -140,7 +147,6 @@ CPU_WARMUP_SECONDS = 3.0        # Ignore vs-zip spin-up before sampling CPU usag
 # GPU / Plugin Paths
 VS_PLUGINS_DIR = (BASE_DIR / "VapourSynth" / "Lib" / "site-packages"
                   / "vapoursynth" / "plugins")
-VS_HIP_SOURCE_DIR = TOOLS_DIR / "vs-hip"
 
 try:
     from vstools import core, clip_async_render
@@ -203,12 +209,12 @@ def detect_gpu_vendor():
     return vendor
 
 
-# variant -> (vs-hip DLL, FFVship exe). Order matters only for readability;
-# the winner is chosen purely on measured fps.
+# variant -> (vs-hip DLL source path, FFVship exe). Order matters only for
+# readability; the winner is chosen purely on measured fps. Vulkan is
+# turbo-vship: both its entries point into tools\vs-hip\turbo-vship v5.1.2-turbo.1.
 GPU_BACKENDS = {
-    "nvidia": ("libvship_NVIDIA.dll", FFVSHIP_NVIDIA_EXE),
-    "amd": ("libvship_AMD.dll", FFVSHIP_AMD_EXE),
-    "vulkan": ("libvship_VULKAN.dll", FFVSHIP_VULKAN_EXE),
+    variant: (VSHIP_DLL_SOURCES[variant], FFVSHIP_EXES[variant])
+    for variant in ("nvidia", "amd", "vulkan")
 }
 
 # Which variants are worth benchmarking for a given detected vendor. Intel has
@@ -310,15 +316,29 @@ def parse_bat_settings(bat_path):
     return settings
 
 
+# Comment line bat-builder adds to give set_bat_value room for longer values.
+SPARE_ROOM_RE = re.compile(r"^:: Spare room, do not delete: (-+)$")
+
+
+def take_spare_room(lines, need):
+    """Shorten the .bat's "Spare room" line by `need` bytes. False if it can't."""
+    for idx, raw in enumerate(lines):
+        body = raw.rstrip("\r\n")
+        m = SPARE_ROOM_RE.match(body)
+        if m and len(m.group(1)) > need:
+            lines[idx] = body[:-need] + raw[len(body):]
+            return True
+    return False
+
+
 def set_bat_value(bat_path, key, value):
     """Write key=value into the .bat WITHOUT changing the file's byte length.
 
     cmd.exe reads a running batch file by byte offset, so an edit made while
-    the .bat is executing must not shift any bytes. bat-builder reserves
-    trailing spaces AFTER the closing quote of each custom line; cmd ignores
-    everything after the closing quote of a `set "key=value"` line, so the
-    value is written inside the quotes and the leftover reserve stays as
-    padding. `if defined` checks in the .bat keep working because an empty
+    the .bat is executing must not shift any bytes. A longer value takes the
+    room from bat-builder's "Spare room" comment line. Older .bat files have
+    trailing spaces after the closing quote instead; cmd ignores those, so
+    they are used first and any left over stay as padding. `if defined` checks in the .bat keep working because an empty
     quoted value leaves the variable undefined."""
     value = str(value)
     key_l = key.lower()
@@ -349,9 +369,10 @@ def set_bat_value(bat_path, key, value):
             new_body = new_core + " " * (len(body) - len(new_core))
         else:
             new_body = new_core
-            print(f"[Optimize] Warning: value '{value}' is wider than the reserved "
-                  f"space for {key}; the .bat byte length will change. If this run "
-                  f"was launched by that .bat, re-launch it before encoding.", file=sys.stderr)
+            if not take_spare_room(lines, len(new_core) - len(body)):
+                print(f"[Optimize] Warning: value '{value}' is wider than the reserved "
+                      f"space for {key}; the .bat byte length will change. If this run "
+                      f"was launched by that .bat, re-launch it before encoding.", file=sys.stderr)
 
         lines[idx] = new_body + ending
         try:
@@ -499,7 +520,7 @@ def build_benchmark_source_clip():
 
     When settings.txt filtering is enabled, this mirrors the temporary
     VapourSynth script that Auto-Boost-Av1an.py builds (initialize_clip ->
-    denoise/deband hooks -> downscale -> finalize_clip) and exec()s it the
+    deband/denoise hooks -> downscale -> finalize_clip) and exec()s it the
     same way Auto-Boost does, so the benchmark pays the same filtering CPU
     cost as a real metrics pass. Crop is left off for the benchmark, which
     only makes the result slightly conservative."""
@@ -541,9 +562,9 @@ src = core.ffms2.Source(source=r"{source}", cachefile=r"{cache}")
 # Initialize (Fixes Placebo bitdepth error by ensuring 16-bit)
 src = initialize_clip(src)
 
-# Optional settings.txt denoise/deband hooks
-{denoise_line}
+# Optional settings.txt deband/denoise hooks (deband first, then denoise)
 {deband_line}
+{denoise_line}
 
 # DOWNSCALE
 should_downscale = {downscale}
@@ -584,7 +605,7 @@ if should_downscale:
         if target_w % 2 != 0:
             target_w -= 1
         if target_w < src.width or target_h < src.height:
-            src = core.placebo.Resample(src, target_w, target_h, filter=pl_filter)
+            src = core.vszip.Resample(src, target_w, target_h, filter=pl_filter)
 
 # Finalize (Sets 10-bit output)
 final = finalize_clip(src)
@@ -747,7 +768,44 @@ def adopt_benchmark_sample():
         print(f"[Sample] Falling back to {SAMPLE_FILE.name}", file=sys.stderr)
 
 
+def install_condor_libvship(variant=None):
+    """Copy the libvship build for `variant` to tools\\av1an\\libvship.dll for av1an.exe.
+
+    av1an scores on the GPU through this copy whichever tool won the SSIMU2
+    benchmark, so a CPU or unknown winner still installs the build for this
+    machine's GPU. On a machine with no usable GPU av1an reports it unavailable
+    and scores on the CPU instead.
+    """
+    if variant not in GPU_BACKENDS:
+        variant = FALLBACK_VARIANTS.get(detect_gpu_vendor(), "vulkan")
+    src = GPU_BACKENDS[variant][0]
+    dst_dir = TOOLS_DIR / "av1an"
+    try:
+        # Vulkan (turbo-vship) copies its whole folder into tools\av1an.
+        install_vship(variant, dst_dir, "libvship.dll")
+    except FileNotFoundError:
+        print(f"Warning: {src} was not found; av1an's libvship.dll was not updated.", file=sys.stderr)
+        return False
+    except OSError as exc:
+        print(f"Warning: could not copy {src.name} to {dst_dir}: {exc}", file=sys.stderr)
+        return False
+    if variant == "vulkan":
+        print(f"[Av1an] Installed turbo-vship (all of {src.parent.name}) into tools\\av1an", file=sys.stderr)
+    else:
+        print(f"[Av1an] Installed {src.name} as tools\\av1an\\libvship.dll", file=sys.stderr)
+    return True
+
+
 def write_ssimu2_config(tool="vs-hip", filter_tool="vs-hip", workercount=1, variant="nvidia", streams=1):
+    # tools/tonemap-benchmark.py keeps its answer (tonemap-*= lines) in this
+    # file too; a re-run of this benchmark must not throw it away.
+    kept = []
+    try:
+        for raw in CONFIG_FILE.read_text(encoding="utf-8", errors="replace").splitlines():
+            if raw.split("=", 1)[0].strip().lower().replace("_", "-").startswith("tonemap-"):
+                kept.append(raw.strip())
+    except OSError:
+        pass
     with open(CONFIG_FILE, "w", encoding="utf-8") as f:
         f.write(f"tool={tool}\n")
         f.write(f"filter-tool={filter_tool}\n")
@@ -756,6 +814,9 @@ def write_ssimu2_config(tool="vs-hip", filter_tool="vs-hip", workercount=1, vari
             f.write(f"variant={variant}\n")
         if streams:
             f.write(f"streams={max(1, int(streams))}\n")
+        for line in kept:
+            f.write(line + "\n")
+    install_condor_libvship(variant)
 
 def force_remove(path: Path):
     if not path.exists():
@@ -797,98 +858,68 @@ def cleanup_temp_files():
         except:
             pass
 
-def setup_svt_av1_fork(target_fork="5fish"):
-    """Swaps in the standard SVT-AV1 encoder build for benchmarking."""
-    print(f"Setting up SVT-AV1 fork: {target_fork}", file=sys.stderr)
+# The encoded clip the metric backends are benchmarked against is made the way
+# bat-builder's "4: Auto-Boost-Essential" makes its FINAL pass: one direct
+# SvtAv1EncApp run of SVT-AV1-Essential, no av1an, no scene split, no zones.
+# Essential v4.3.1+ has FFMS2 built in, so it reads the .mkv sample directly.
+# On Essential --speed overrides --preset; "slow" is preset 4 (the same mapping
+# Essential\essential-dispatch.py uses).
+ESSENTIAL_FORK_NEEDLE = "essential"
+# Always this build: x86-64-v3+znver2 runs on every CPU the package supports.
+ESSENTIAL_BUILD_FOLDER = "Windows_x86-64_ffms2_x86-64-v3+znver2"
+BENCH_ENCODE_PARAMS = ["--speed", "slow", "--crf", "30"]
+MKVMERGE_EXE = TOOLS_DIR / "MKVToolNix" / "mkvmerge.exe"
 
-    fork_parent = None
-    if FORKS_DIR.exists():
-        for f in FORKS_DIR.iterdir():
-            if f.is_dir() and target_fork.lower() in f.name.lower():
-                fork_parent = f
-                break
 
-    if fork_parent:
-        target_subfolder = None
-        subfolders = [d for d in fork_parent.iterdir() if d.is_dir()]
+def find_essential_encoder():
+    """SvtAv1EncApp.exe of SVT-AV1-Essential's x86-64-v3+znver2 build, run in place."""
+    if not FORKS_DIR.exists():
+        return None
+    parents = sorted((d for d in FORKS_DIR.iterdir()
+                      if d.is_dir() and ESSENTIAL_FORK_NEEDLE in d.name.lower()),
+                     key=lambda d: d.name.lower())
+    for parent in parents:
+        exe = parent / ESSENTIAL_BUILD_FOLDER / "SvtAv1EncApp.exe"
+        if exe.exists():
+            return exe
+    return None
 
-        # The benchmark only needs an encoder that runs, so prefer the builds
-        # every CPU can execute. Never fall back to an arbitrary subfolder:
-        # picking an icelake/znver4/znver5 build on a CPU without AVX-512
-        # crashes the benchmark instead of just running it slowly.
-        for needle in ('x86-64-v3', 'znver2', 'x86-64-v2'):
-            for sub in subfolders:
-                if needle in sub.name.lower():
-                    target_subfolder = sub
-                    break
-            if target_subfolder:
-                break
-
-        if not target_subfolder:
-            if not subfolders:
-                # A fork like 'custom' can hold the exe directly.
-                target_subfolder = fork_parent
-            elif len(subfolders) == 1:
-                # Only one build shipped, so there is nothing safer to pick.
-                target_subfolder = subfolders[0]
-
-        if target_subfolder:
-            exe_src = target_subfolder / "SvtAv1EncApp.exe"
-            exe_dest = AV1AN_DIR / "SvtAv1EncApp.exe"
-
-            try:
-                if exe_dest.exists():
-                    exe_dest.unlink()
-            except Exception as e:
-                print(f"   - Warning: Could not clean up old SVT-AV1 files: {e}", file=sys.stderr)
-
-            if exe_src.exists():
-                try:
-                    shutil.copy2(exe_src, exe_dest)
-                    print(f"   - Copied SvtAv1EncApp.exe from {target_subfolder.name}", file=sys.stderr)
-                except Exception as e:
-                    print(f"   - Error copying fork files: {e}", file=sys.stderr)
-            else:
-                print(f"   - Error: SvtAv1EncApp.exe not found in {target_subfolder}", file=sys.stderr)
-        else:
-            print(f"   - Warning: No x86-64-v3/znver2 build found in {fork_parent.name}; "
-                  f"leaving the existing SvtAv1EncApp.exe in place.", file=sys.stderr)
-    else:
-        print(f"   - Warning: Could not find a fork directory matching '{target_fork}' in {FORKS_DIR}", file=sys.stderr)
 
 def run_fast_pass():
-    print("Generating benchmark assets (Fast Pass)...", file=sys.stderr)
+    print("Generating benchmark assets (SVT-AV1-Essential preset 4, single pass)...", file=sys.stderr)
     output_file = TEMP_DIR / "sample_fastpass.mkv"
-    if not TEMP_DIR.exists():
-        TEMP_DIR.mkdir(parents=True, exist_ok=True)
+    ivf_file = TEMP_DIR / "sample_fastpass.ivf"
+    TEMP_DIR.mkdir(parents=True, exist_ok=True)
 
-    vpy_content = f"""
-import vapoursynth as vs
-core = vs.core
-src = core.ffms2.Source(source=r"{SAMPLE_FILE}")
-src.set_output()
-"""
-    vpy_path = TEMP_DIR / "source.vpy"
-    with open(vpy_path, "w", encoding="utf-8") as f:
-        f.write(vpy_content)
+    encoder = find_essential_encoder()
+    if encoder is None:
+        print(f"Error: SVT-AV1-Essential {ESSENTIAL_BUILD_FOLDER}\\SvtAv1EncApp.exe not found in {FORKS_DIR}", file=sys.stderr)
+        return None
 
-    cmd = [
-        str(AV1AN_EXE), "-i", str(vpy_path), "-e", "svt-av1",
-        "-c", "mkvmerge", "-w", "2",
-        "-m", "bestsource", 
-        "-v", "--preset 10 --crf 35", "-o", str(output_file)
-    ]
-
+    cmd = [str(encoder), "-i", str(SAMPLE_FILE), "--progress", "2",
+           *BENCH_ENCODE_PARAMS, "-b", str(ivf_file)]
     try:
+        print(f"   Encoder: {encoder.parent.parent.name}\\{encoder.parent.name}", file=sys.stderr)
         if VERBOSE:
-            print(f"[Fast Pass CMD] {' '.join(cmd)}", file=sys.stderr)
-        
+            print(f"[Encode CMD] {' '.join(cmd)}", file=sys.stderr)
         print("-" * 50, file=sys.stderr)
         subprocess.run(cmd, check=True, cwd=TEMP_DIR)
         print("-" * 50, file=sys.stderr)
+        if not ivf_file.exists() or ivf_file.stat().st_size == 0:
+            raise RuntimeError(f"encoder produced no output at {ivf_file}")
+
+        # Wrap the raw .ivf in .mkv. mkvmerge exits 1 on warnings only.
+        mux = subprocess.run([str(MKVMERGE_EXE), "-q", "-o", str(output_file), str(ivf_file)],
+                             cwd=TEMP_DIR)
+        if mux.returncode > 1 or not output_file.exists():
+            raise RuntimeError(f"mkvmerge failed with exit code {mux.returncode}")
+        try:
+            ivf_file.unlink()
+        except OSError:
+            pass
         return output_file
-    except subprocess.CalledProcessError as e:
-        print(f"Error: Fast pass generation failed. {e}", file=sys.stderr)
+    except (subprocess.CalledProcessError, OSError, RuntimeError) as e:
+        print(f"Error: Benchmark encode failed. {e}", file=sys.stderr)
         return None
 
 def _print_progress(percent: float, end: bool = False, elapsed: float = 0.0):
@@ -900,11 +931,16 @@ def _print_progress(percent: float, end: bool = False, elapsed: float = 0.0):
 
 # --- BENCHMARK FUNCTIONS ---
 
-def benchmark_gpu_candidate(dll_name: str, encoded_file: Path, num_streams: int):
-    print(f"   Benchmarking vs-hip GPU ({dll_name} | Streams: {num_streams})...", file=sys.stderr)
+def _vship_label(variant):
+    src = GPU_BACKENDS[variant][0]
+    return f"{src.parent.name}/{src.name}" if variant == "vulkan" else src.name
 
-    dst_dll = VS_PLUGINS_DIR / dll_name
-    src_dll = VS_HIP_SOURCE_DIR / dll_name
+
+def benchmark_gpu_candidate(variant: str, encoded_file: Path, num_streams: int):
+    src_dll = GPU_BACKENDS[variant][0]
+    dst_dll = VS_PLUGINS_DIR / src_dll.name
+    dll_name = _vship_label(variant)
+    print(f"   Benchmarking vs-hip GPU ({dll_name} | Streams: {num_streams})...", file=sys.stderr)
 
     bench_script = f"""
 import sys
@@ -1127,9 +1163,9 @@ except Exception as e:
 
     return (fps, elapsed_time) if fps > 0 else (0.0, 0.0)
 
-def run_gpu_suite(dll_name, encoded_file, variant_name):
-    src_dll = VS_HIP_SOURCE_DIR / dll_name
-    dst_dll = VS_PLUGINS_DIR / dll_name
+def run_gpu_suite(variant, encoded_file, variant_name=None):
+    variant_name = variant_name or variant
+    src_dll = GPU_BACKENDS[variant][0]
 
     if not src_dll.exists():
         return 0.0, 1, 0.0
@@ -1138,14 +1174,16 @@ def run_gpu_suite(dll_name, encoded_file, variant_name):
         force_remove(f)
 
     try:
-        shutil.copy(src_dll, dst_dll)
-    except:
+        # Vulkan (turbo-vship) copies its whole folder, ffms2.dll included.
+        install_vship(variant, VS_PLUGINS_DIR)
+    except Exception as e:
+        print(f"   [vs-hip-{variant_name}] Could not install {_vship_label(variant)}: {e}", file=sys.stderr)
         return 0.0, 1, 0.0
 
     results = []
 
     for s in range(1, 5):
-        fps, elapsed_time = benchmark_gpu_candidate(dll_name, encoded_file, num_streams=s)
+        fps, elapsed_time = benchmark_gpu_candidate(variant, encoded_file, num_streams=s)
         
         if s == 1 and fps <= 0.0:
             print(f"   [vs-hip-{variant_name}] Stream=1 failed. Skipping remaining tests.", file=sys.stderr)
@@ -1628,8 +1666,8 @@ def run_full_suite(target_fork="5fish", use_filters=False):
         if use_filters:
             adopt_benchmark_sample()
 
-        # Setup specific SVT-AV1 fork with AVX-512 detection before pass
-        setup_svt_av1_fork(target_fork=target_fork)
+        # The benchmark encode runs SVT-AV1-Essential in place (see
+        # run_fast_pass), so tools\\av1an\\SvtAv1EncApp.exe is left alone.
 
         encoded_file = run_fast_pass()
         if not encoded_file:
@@ -1648,8 +1686,7 @@ def run_full_suite(target_fork="5fish", use_filters=False):
 
         # 1. vs-hip (in-process VapourSynth plugin)
         for variant in planned:
-            dll_name = GPU_BACKENDS[variant][0]
-            fps, streams, elapsed = run_gpu_suite(dll_name, encoded_file, variant)
+            fps, streams, elapsed = run_gpu_suite(variant, encoded_file)
             if fps > 0:
                 print(f"   [vs-hip-{variant}] FPS: {fps:.2f} | Streams: {streams} | Time: {elapsed:.2f}s", file=sys.stderr)
                 results.append({"tool": "vs-hip", "variant": variant, "fps": fps,
@@ -1706,11 +1743,11 @@ def run_full_suite(target_fork="5fish", use_filters=False):
 
         # POST-WINNER SETUP
         if winner['tool'] == "vs-hip":
-            dll_name = f"libvship_{winner['variant'].upper()}.dll"
-            src = VS_HIP_SOURCE_DIR / dll_name
-            dst = VS_PLUGINS_DIR / dll_name
-            if src.exists():
-                shutil.copy(src, dst)
+            # Vulkan (turbo-vship) copies its whole folder, ffms2.dll included.
+            try:
+                install_vship(winner['variant'], VS_PLUGINS_DIR)
+            except Exception as e:
+                print(f"   [vs-hip] Could not install {_vship_label(winner['variant'])}: {e}", file=sys.stderr)
             
             update_auto_boost_script(winner['streams'])
         else:
@@ -1775,8 +1812,9 @@ def run_optimize_mode(bat_arg=None):
     existing_workers = bat.get("custom-ssim2-workers", "").strip()
     existing_tool = bat.get("custom-ssim2-tool", "").strip()
     if existing_workers.isdigit() and int(existing_workers) > 0 and existing_tool:
-        print(f"[Optimize] custom-ssim2-tool={existing_tool} and custom-ssim2-workers={existing_workers} already set in "
-              f"{bat_path.name}. Skipping benchmark.", file=sys.stderr)
+        if os.environ.get("VERBOSE", "").strip().lower() == "--verbose":
+            print(f"[Optimize] custom-ssim2-tool={existing_tool} and custom-ssim2-workers={existing_workers} already set in "
+                  f"{bat_path.name}. Skipping benchmark.", file=sys.stderr)
         return
 
     fork = (bat.get("fork", "5fish") or "5fish").strip()
@@ -1831,6 +1869,9 @@ def _parse_cli(argv):
 
 
 if __name__ == "__main__":
+    # Installs av1an's DLL from the existing config without benchmarking.
+    if "--sync-condor-libvship" in sys.argv[1:]:
+        sys.exit(0 if install_condor_libvship(read_ssimu2_config().get("variant")) else 1)
     optimize, bat_arg = _parse_cli(sys.argv[1:])
     try:
         if optimize:

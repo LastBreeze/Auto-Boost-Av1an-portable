@@ -27,7 +27,7 @@ stop_display = threading.Event()
 # Regex for FFMPEG progress parsing
 re_ffmpeg = re.compile(r"time=\s*(\S+).*bitrate=\s*(\S+).*speed=\s*(\S+)")
 
-# Regex for OPUSENC progress parsing
+# Regex for vac-enc progress parsing
 # Matches "99%" or " 9%" at the end of the string or surrounded by spaces/brackets
 re_opus_pct = re.compile(r"(\d+)%")
 
@@ -39,7 +39,7 @@ ROOT_DIR = SCRIPT_DIR.parent
 # TOOLS
 FFMPEG_EXE = ROOT_DIR / "tools" / "av1an" / "ffmpeg.exe"
 FFPROBE_EXE = ROOT_DIR / "tools" / "av1an" / "ffprobe.exe" 
-OPUSENC_EXE = ROOT_DIR / "tools" / "opus" / "opusenc.exe"
+VAC_ENC_EXE = ROOT_DIR / "tools" / "vac-enc" / "vac-enc.exe"
 MKV_DIR = ROOT_DIR / "tools" / "MKVToolNix"
 MKVMERGE_EXE = MKV_DIR / "mkvmerge.exe"
 MKVEXTRACT_EXE = MKV_DIR / "mkvextract.exe"
@@ -59,7 +59,8 @@ def load_settings():
         "5.1": "256",
         "2.1": "192",
         "2.0": "128",
-        "zlib-subtitles": "False"
+        "zlib-subtitles": "False",
+        "discard-lossy-audio": "False"
     }
 
     if not SETTINGS_FILE.exists():
@@ -89,6 +90,10 @@ def setting_is_enabled(key):
 # heavily-typeset ASS tracks a lot, but not every player supports compressed
 # tracks (Jellyfin shows them as gibberish).
 SUBTITLE_COMPRESSION = "zlib" if setting_is_enabled("zlib-subtitles") else "none"
+
+# When enabled, audio tracks that were not re-encoded (preserved lossy tracks
+# such as AC3/AAC/DTS core) are dropped; only the newly encoded Opus tracks are muxed.
+DISCARD_LOSSY_AUDIO = setting_is_enabled("discard-lossy-audio")
 
 def run_command(cmd, capture_output=False):
     """Run a subprocess command safely without bleeding stderr to console."""
@@ -319,6 +324,70 @@ def get_audio_channels(filepath):
 
     return "2"
 
+def get_channel_layout(filepath):
+    """Returns ffprobe's channel_layout string for the first audio stream ('' if unknown)."""
+    exes_to_try = []
+    if Path(FFPROBE_EXE).exists():
+        exes_to_try.append(str(FFPROBE_EXE))
+    if shutil.which("ffprobe"):
+        exes_to_try.append("ffprobe")
+
+    for exe in exes_to_try:
+        cmd = [exe, '-v', 'error', '-select_streams', 'a:0',
+               '-show_entries', 'stream=channel_layout', '-of', 'csv=p=0', str(filepath)]
+        try:
+            return subprocess.check_output(cmd, stderr=subprocess.DEVNULL, text=True).strip()
+        except Exception:
+            continue
+    return ""
+
+# vac-enc copies input channels into the Opus stream without reordering, but
+# Opus (Vorbis mapping family 1) expects a different order than WAV/FLAC/ffmpeg:
+#   3ch: L C R | 5ch: FL C FR RL RR | 6ch: FL C FR RL RR LFE
+#   7ch: FL C FR SL SR RC LFE | 8ch: FL C FR SL SR RL RR LFE
+# So we reorder during the intermediate FLAC step.
+# Each entry: ffmpeg layout -> list of source channel indices (ffmpeg order) in Opus order.
+OPUS_ORDER_BY_LAYOUT = {
+    "3.0":       [0, 2, 1],                  # FL FR FC
+    "quad":      [0, 1, 2, 3],               # FL FR BL BR
+    "quad(side)":[0, 1, 2, 3],               # FL FR SL SR
+    "5.0":       [0, 2, 1, 3, 4],            # FL FR FC BL BR
+    "5.0(side)": [0, 2, 1, 3, 4],            # FL FR FC SL SR
+    "5.1":       [0, 2, 1, 4, 5, 3],         # FL FR FC LFE BL BR
+    "5.1(side)": [0, 2, 1, 4, 5, 3],         # FL FR FC LFE SL SR
+    "6.1":       [0, 2, 1, 5, 6, 4, 3],      # FL FR FC LFE BC SL SR
+    "6.1(back)": [0, 2, 1, 4, 5, 6, 3],      # FL FR FC LFE BL BR BC
+    "7.1":       [0, 2, 1, 6, 7, 4, 5, 3],   # FL FR FC LFE BL BR SL SR
+}
+# Layout to convert unusual layouts to (and to assume when the layout is unknown).
+CANONICAL_LAYOUT = {"3": "3.0", "4": "quad", "5": "5.0", "6": "5.1", "7": "6.1", "8": "7.1"}
+
+def build_opus_reorder_filter(channels, layout):
+    """Returns an ffmpeg -af string that puts the channels in Opus order, or None."""
+    canon = CANONICAL_LAYOUT.get(channels)
+    if not canon:
+        return None  # mono/stereo need nothing; >8ch left untouched
+
+    prefix = ""
+    if layout in OPUS_ORDER_BY_LAYOUT:
+        order = OPUS_ORDER_BY_LAYOUT[layout]
+    else:
+        order = OPUS_ORDER_BY_LAYOUT[canon]
+        # Known-but-unusual layout (e.g. 2.1, 4.0, 7.1(wide)): remap to the canonical one first.
+        # Unknown layout ("" / "6 channels"): assume the default ffmpeg order for that count.
+        if layout and "channels" not in layout:
+            prefix = f"aformat=channel_layouts={canon},"
+
+    if len(order) != int(channels):
+        return None
+
+    # Output is labelled with the canonical layout but holds Opus-ordered data;
+    # the intermediate file only exists to feed vac-enc, which ignores the label.
+    mapping = "|".join(f"c{i}=c{src}" for i, src in enumerate(order))
+    return f"{prefix}pan={canon}|{mapping}"
+
+INTERMEDIATE_DIR = Path("_opus_intermediate")
+
 def worker_flac(slot_id):
     while True:
         try:
@@ -326,22 +395,21 @@ def worker_flac(slot_id):
         except queue.Empty:
             break
         
-        output_file = input_file.with_suffix('.flac')
+        output_file = INTERMEDIATE_DIR / input_file.with_suffix('.flac').name
         fname = smart_truncate(input_file.name)
         
         slot_status[slot_id] = f"{slot_id+1}: [FLAC] {fname}.. Checking"
         
         channels = get_audio_channels(input_file)
+        layout = get_channel_layout(input_file)
         
         cmd = [FFMPEG_EXE, '-y', '-i', str(input_file), '-c:a', 'flac', 
                '-sample_fmt', 's16', '-compression_level', '0']
         
         status_suffix = ""
-        if channels == "1":
-            # Force Mono to Stereo conversion
-            cmd.extend(['-ac', '2'])
-            status_suffix = " (Mono->Stereo)"
-        
+        reorder = build_opus_reorder_filter(channels, layout)
+        if reorder:
+            cmd.extend(['-af', reorder])
         cmd.append(str(output_file))
         
         slot_status[slot_id] = f"{slot_id+1}: [FLAC] {fname}.. Start{status_suffix}"
@@ -378,7 +446,8 @@ def worker_opus(slot_id):
         except queue.Empty:
             break
         
-        output_file = input_file.with_suffix('.opus')
+        # Intermediates live in INTERMEDIATE_DIR; the .opus goes next to the MKVs for muxing
+        output_file = Path(input_file.stem + '.opus')
         fname = smart_truncate(input_file.name)
         
         slot_status[slot_id] = f"{slot_id+1}: [OPUS] {fname}.. Probing"
@@ -422,7 +491,7 @@ def worker_opus(slot_id):
         
         slot_status[slot_id] = f"{slot_id+1}: [OPUS] {fname}.. Init ({display_ch} @ {bitrate}k)"
 
-        cmd = [OPUSENC_EXE, '--bitrate', bitrate, str(input_file), str(output_file)]
+        cmd = [VAC_ENC_EXE, '-b', bitrate, str(input_file), str(output_file)]
         
         try:
             proc = subprocess.Popen(
@@ -436,7 +505,7 @@ def worker_opus(slot_id):
             
             # --- IMPROVED READER LOOP ---
             # We read byte-by-byte or in small chunks, effectively looking for the carriage return updates.
-            # However, opusenc updates purely with \r. Reading large chunks is fine if we search via regex.
+            # However, vac-enc updates purely with \r. Reading large chunks is fine if we search via regex.
             # Using a larger buffer (64) prevents "splitting" the digit from the % sign.
             
             while True:
@@ -581,6 +650,13 @@ def mux_final_files(copy_titles_for_encoded):
         cmd.append(str(mkv_path))
 
         sorted_ids = sorted(track_candidates.keys())
+
+        discard_unencoded = DISCARD_LOSSY_AUDIO
+        if discard_unencoded and not any(
+                track_candidates[t]['opus'] and track_candidates[t]['orig'] for t in sorted_ids):
+            print("  ! discard-lossy-audio is on, but no tracks were encoded for this file. "
+                  "Keeping original audio so the output is not left without audio.")
+            discard_unencoded = False
         
         for tid in sorted_ids:
             cand = track_candidates[tid]
@@ -592,6 +668,9 @@ def mux_final_files(copy_titles_for_encoded):
 
             original_title = audio_track_titles.get(tid, "")
             is_opus = bool(cand['opus'] and cand['orig'])
+            if discard_unencoded and not is_opus:
+                print(f"  - Track {tid}: discarded (not encoded, discard-lossy-audio=True)")
+                continue
             title_flag = original_title if (not is_opus or copy_titles_for_encoded) else ""
             
             delay_ms = get_track_delay_ms(mkv_path, tid)
@@ -640,27 +719,23 @@ def main():
         to_flac = []
         to_opus = []
         
-        print("\nAnalyzing audio channels for processing logic...")
         for f in to_encode_candidates:
-            channels = get_audio_channels(f)
-            
-            if channels == "1":
-                to_flac.append(f) 
-            elif f.suffix == '.flac':
-                to_opus.append(f)
-            elif f.suffix == '.opus':
-                pass 
-            else:
+            # Every track goes through the intermediate FLAC step (FLAC sources too),
+            # because that step puts multichannel audio in Opus channel order.
+            if f.suffix != '.opus':
                 to_flac.append(f)
         
         if to_flac:
-            run_phase(to_flac, worker_flac, "Converting to Intermediate FLAC (and Upmixing Mono)")
+            INTERMEDIATE_DIR.mkdir(exist_ok=True)
+            run_phase(to_flac, worker_flac, "Converting to Intermediate FLAC")
             for f in to_flac:
-                to_opus.append(f.with_suffix('.flac'))
+                to_opus.append(INTERMEDIATE_DIR / f.with_suffix('.flac').name)
         
         if to_opus:
             valid_opus_inputs = [f for f in to_opus if f.exists()]
             run_phase(valid_opus_inputs, worker_opus, "Encoding to Opus")
+
+        shutil.rmtree(INTERMEDIATE_DIR, ignore_errors=True)
 
         mux_final_files(copy_titles_for_encoded)
         

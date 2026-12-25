@@ -38,6 +38,7 @@ except Exception:  # pragma: no cover - wakepy ships with the package
 
 from svt_fork_setup import setup_svt_av1_fork
 import tonemap_backend
+import scene_method
 import source_filter
 import vpy_template
 import lossless_mode
@@ -104,23 +105,48 @@ def scene_detection_env():
     """Environment for scene detection subprocesses.
 
     Forces unbuffered Python output so live progress lines from
-    Progressive-Scene-Detection.py are visible in the parent console.
+    the scene detection script are visible in the parent console.
     """
     env = os.environ.copy()
+    env.pop("AUTOBOOST_AV1AN_PROGRESS", None)  # full-screen TUI is encode-only
     env["PYTHONUNBUFFERED"] = "1"
     env["AUTOBOOST_SCENE_X264_PROGRESS"] = "1"
     return env
 
+MULTI_SETTINGS_KEY = "__multi__"
+
+
 def parse_settings_lines(lines):
-    """Parse settings.txt lines into a case-insensitive key/value dict."""
+    """Parse settings.txt lines into a case-insensitive key/value dict.
+
+    A key repeated on several lines still resolves to its last value, but every
+    value it was given is also kept under MULTI_SETTINGS_KEY so settings that
+    accept a list of locations (ntfy=) can walk all of them."""
     settings = {}
+    multi = {}
     for line in lines:
         line = line.strip()
         if not line or line.startswith(("#", ";", "[")) or "=" not in line:
             continue
         key, value = line.split("=", 1)
-        settings[key.strip().lower()] = value.strip()
+        key = key.strip().lower()
+        value = value.strip()
+        settings[key] = value
+        multi.setdefault(key, []).append(value)
+    settings[MULTI_SETTINGS_KEY] = multi
     return settings
+
+
+def get_settings_values(settings, key_name):
+    """Every value settings.txt gave a key, in file order. Falls back to the
+    single value for dicts that did not come from parse_settings_lines()."""
+    settings = settings or {}
+    multi = settings.get(MULTI_SETTINGS_KEY) or {}
+    values = multi.get(key_name.lower())
+    if values:
+        return list(values)
+    single = settings.get(key_name.lower())
+    return [single] if single else []
 
 
 def set_settings_value(settings_path, key, value):
@@ -165,6 +191,119 @@ def find_active_bat_file(tools_dir, root_dir):
     return None
 
 
+def run_av1an_saving_workers(cmd, work_dir, on_workers):
+    """subprocess.check_call for an av1an_legacy.py run with --workers auto.
+    av1an_legacy.py writes the benchmarked worker count to the file named by
+    AV1AN_WORKERS_REPORT before the encode starts; it is picked up here while
+    av1an keeps running and handed to `on_workers` at once, so it survives an
+    interrupted encode. The console output is left untouched."""
+    report = os.path.join(work_dir, "av1an-workers-report.txt")
+    try:
+        os.remove(report)
+    except OSError:
+        pass
+    env = os.environ.copy()
+    env["AV1AN_WORKERS_REPORT"] = report
+    reported = False
+
+    def check_report():
+        nonlocal reported
+        if reported or not os.path.exists(report):
+            return
+        try:
+            with open(report, "r", encoding="utf-8") as f:
+                value = f.read().strip()
+        except OSError:
+            return
+        if value.isdigit() and int(value) > 0:
+            reported = True
+            on_workers(value)
+
+    with subprocess.Popen(cmd, cwd=work_dir, env=env) as proc:
+        try:
+            while proc.poll() is None:
+                check_report()
+                try:
+                    proc.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    pass
+        except BaseException:
+            proc.kill()
+            raise
+    check_report()
+    try:
+        os.remove(report)
+    except OSError:
+        pass
+    if proc.returncode != 0:
+        raise subprocess.CalledProcessError(proc.returncode, cmd)
+
+
+def write_bat_custom_workers(bat_path, value):
+    """Fill in set "custom-av1an-workers=<value>" in the .bat that launched
+    this run, keeping every byte after the current command where it was.
+
+    cmd.exe is still running that .bat and resumes it by byte offset once
+    this dispatcher exits, so the bytes before the dispatch line have to
+    add up to the same length. A longer value first uses the reserved
+    trailing spaces on its own line, then removes blank lines above the
+    dispatch command to make room. If there is not enough room nothing is
+    written. Returns True when the value was written."""
+    key = b"custom-av1an-workers"
+    try:
+        with open(bat_path, "rb") as f:
+            lines = f.read().splitlines(keepends=True)
+    except OSError as e:
+        print(f"{RED}[Dispatch] Could not read {os.path.basename(bat_path)}: {e}{RESET}")
+        return False
+
+    def body_of(raw):
+        return raw.rstrip(b"\r\n")
+
+    set_idx = next((i for i, raw in enumerate(lines)
+                    if re.match(rb'^\s*set\s+"' + key + rb'=', body_of(raw), re.IGNORECASE)), None)
+    call_idx = next((i for i, raw in enumerate(lines) if b"av1an-dispatch.py" in raw.lower()
+                     and not body_of(raw).lstrip().startswith(b"::")), None)
+    if set_idx is None or call_idx is None or set_idx > call_idx:
+        print(f"{RED}[Dispatch] custom-av1an-workers line not found before the dispatch "
+              f"command in {os.path.basename(bat_path)}; worker count not saved.{RESET}")
+        return False
+
+    body = body_of(lines[set_idx])
+    ending = lines[set_idx][len(body):]
+    lead = body[:len(body) - len(body.lstrip())]
+    core = lead + b'set "' + key + b"=" + str(value).encode("ascii") + b'"'
+    need = len(core) - len(body)
+    removed = []
+    if need > 0:
+        freed = 0
+        for i in range(call_idx - 1, -1, -1):
+            if freed >= need:
+                break
+            if i != set_idx and body_of(lines[i]).strip() == b"":
+                removed.append(i)
+                freed += len(lines[i])
+        if freed < need:
+            print(f"{RED}[Dispatch] No room to write custom-av1an-workers={value} into "
+                  f"{os.path.basename(bat_path)} without shifting the running .bat; "
+                  f"put it in by hand.{RESET}")
+            return False
+        need -= freed
+    # need <= 0 now: pad with spaces after the closing quote (cmd ignores them).
+    lines[set_idx] = core + b" " * (-need) + ending
+    for i in sorted(removed, reverse=True):
+        del lines[i]
+    try:
+        with open(bat_path, "r+b") as f:
+            f.seek(0)
+            f.write(b"".join(lines))
+            f.truncate()
+    except OSError as e:
+        print(f"{RED}[Dispatch] Could not write {os.path.basename(bat_path)}: {e}{RESET}")
+        return False
+    return True
+
+
 def read_bat_optimize_settings(tools_dir, root_dir):
     """Parse optimize-workers, custom av1an workers, and custom SSIMU2
     tool/worker settings from the active .bat. Returns an empty dict when the settings are absent, so
@@ -202,6 +341,8 @@ def svt_fork_display_name(fork):
         return "HDR"
     if fork_key in ("5fish", "svt-av1-psy", "psy"):
         return "psy 5fish"
+    if fork_key in ("svt-av1-tritium", "tritium"):
+        return "Tritium"
     if fork_key == "custom":
         return "custom"
     return (fork or "essential").strip() or "Essential"
@@ -217,11 +358,32 @@ def is_hdr_fork(fork):
     return (fork or "").strip().lower() in ("svt-av1-hdr", "hdr")
 
 
+def is_tritium_fork(fork):
+    return (fork or "").strip().lower() in ("svt-av1-tritium", "tritium")
+
+
+def strip_lp_for_mc_denoise(fork, *param_strs):
+    """SVT-AV1-Tritium's --mc-denoise must run without --lp. When the fork is
+    tritium and any of the given param strings contains --mc-denoise, remove
+    every --lp <n> from all of them. Returns the strings in the same order."""
+    if not is_tritium_fork(fork) or not any(
+            re.search(r"(?<!\S)--mc-denoise(?!\S)", p or "") for p in param_strs):
+        return param_strs
+    return tuple(re.sub(r"\s*(?<!\S)--lp\s+\d+(?!\S)", "", p or "") for p in param_strs)
+
+
+# MediaInfo values that carry no usable colour information.
+UNSPECIFIED_COLOR_VALUES = (
+    "", "unspecified", "undefined", "unknown", "reserved", "not applicable", "n/a",
+)
+
+
 def parse_mediainfo_color_metadata(mediainfo_text):
     """Return detected color metadata from MediaInfo text."""
     metadata = {
         "primaries": "",
         "transfer": "",
+        "transfer_original": "",
         "matrix": "",
         "hdr_format": "",
         "chroma_position": "",
@@ -233,6 +395,7 @@ def parse_mediainfo_color_metadata(mediainfo_text):
         "is_bt709": False,
         "is_bt601": False,
         "is_hdr": False,
+        "is_undefined": False,
     }
     for line in mediainfo_text.splitlines():
         if ":" not in line:
@@ -245,6 +408,8 @@ def parse_mediainfo_color_metadata(mediainfo_text):
             metadata["primaries"] = value
         elif key_l == "transfer characteristics":
             metadata["transfer"] = value
+        elif key_l == "transfer_characteristics_original":
+            metadata["transfer_original"] = value
         elif key_l == "matrix coefficients":
             metadata["matrix"] = value
         elif key_l == "hdr format":
@@ -264,6 +429,13 @@ def parse_mediainfo_color_metadata(mediainfo_text):
         elif key_l == "maximum frame-average light level":
             metadata["max_fall"] = value
 
+    # Backward-compatible HLG: the headline value is only "BT.2020 (10-bit)" and
+    # the real curve shows up as "transfer_characteristics_Original: HLG / ...".
+    if map_transfer_code(metadata["transfer"]) not in ("16", "18"):
+        original_code = map_transfer_code(metadata["transfer_original"])
+        if original_code in ("16", "18"):
+            metadata["transfer"] = "HLG" if original_code == "18" else "PQ"
+
     prim_l = metadata["primaries"].lower()
     trans_l = metadata["transfer"].lower()
     mat_l = metadata["matrix"].lower()
@@ -280,6 +452,15 @@ def parse_mediainfo_color_metadata(mediainfo_text):
     )
     metadata["is_hdr"] = any(marker in hdr_format_l for marker in hdr_markers) or any(
         marker in text for text in (prim_l, trans_l, mat_l) for marker in hdr_markers
+    )
+    # Untagged source: MediaInfo either omits the colour lines altogether or
+    # prints a placeholder. Nothing then tells the encoder - or the player -
+    # what the samples mean, so these are tagged BT.709 further down.
+    metadata["is_undefined"] = (
+        not metadata["is_hdr"]
+        and prim_l in UNSPECIFIED_COLOR_VALUES
+        and trans_l in UNSPECIFIED_COLOR_VALUES
+        and mat_l in UNSPECIFIED_COLOR_VALUES
     )
     return metadata
 
@@ -493,7 +674,7 @@ def pause_for_hdr_color_settings(input_path, color_metadata):
     print("\n" + "=" * 80)
     print(f"{RED}[Dispatch] ERROR: HDR color settings are detected in the input file, but they could not be auto-mapped.{RESET}")
     print(f"{RED}[Dispatch] Input: {os.path.basename(input_path)}{RESET}")
-    print(f"{RED}[Dispatch] You need to manually edit the color settings for your .bat file before using the SVT-AV1-HDR fork,{RESET}")
+    print(f"{RED}[Dispatch] You need to manually edit the color settings for your .bat file before using this fork,{RESET}")
     print(f"{RED}[Dispatch] or set tonemap=True in the .bat to tonemap HDR to SDR.{RESET}")
     print(f"{RED}[Dispatch] Detected color settings:{RESET}")
     print(f"{RED}[Dispatch]   Color primaries: {color_metadata.get('primaries') or 'unknown'}{RESET}")
@@ -530,18 +711,9 @@ def resolve_configured_path(configured_path, root_dir, tools_dir, default_filena
     return os.path.join(root_dir, configured_path)
 
 
-def read_ntfy_config(settings, root_dir, tools_dir):
-    ntfy_path_setting = (settings or {}).get("ntfy", "").strip()
-    if ntfy_path_setting.lower() in ("", "false", "off", "none", "disabled"):
-        if not ntfy_path_setting:
-            ntfy_path_setting = os.path.join(tools_dir, "ntfy.txt")
-        else:
-            return {}, None
-    ntfy_path = resolve_configured_path(ntfy_path_setting, root_dir, tools_dir)
-    if not os.path.exists(ntfy_path):
-        # Notifications are optional; a missing ntfy.txt should be silent.
-        return {}, None
-
+def read_ntfy_file(ntfy_path):
+    """Parse one ntfy.txt. Returns an empty dict when it cannot be read; a
+    missing or broken notification config is never fatal."""
     config = {}
     try:
         with open(ntfy_path, "r", encoding="utf-8", errors="replace") as f:
@@ -555,9 +727,32 @@ def read_ntfy_config(settings, root_dir, tools_dir):
                 elif "secretword" not in config:
                     # Backward compatibility with older one-line ntfy.txt files.
                     config["secretword"] = stripped
-    except Exception as e:
-        print(f"[Dispatch] Warning: Could not read ntfy settings from {ntfy_path}: {e}")
-    return config, ntfy_path
+    except Exception:
+        # Notifications are optional; an unreadable ntfy.txt stays silent.
+        return {}
+    return config
+
+
+def read_ntfy_config(settings, root_dir, tools_dir):
+    """Walk every ntfy= location in settings.txt, in file order, and return the
+    first one that exists and names a secret word. settings.txt may list several
+    (ntfy=c:\ntfy.txt plus ntfy=d:\ntfy.txt) because the drive holding the
+    config varies per machine, so a location that is not there is skipped
+    without a word and the next one still gets its turn."""
+    path_settings = get_settings_values(settings, "ntfy") or [""]
+    for ntfy_path_setting in path_settings:
+        ntfy_path_setting = (ntfy_path_setting or "").strip()
+        if ntfy_path_setting.lower() in ("false", "off", "none", "disabled"):
+            # An explicit off switch only disables its own entry: a real path on
+            # another ntfy= line is an opt-in that should still be honoured.
+            continue
+        ntfy_path = resolve_configured_path(ntfy_path_setting, root_dir, tools_dir)
+        if not os.path.exists(ntfy_path):
+            continue
+        config = read_ntfy_file(ntfy_path)
+        if config.get("secretword", "").strip():
+            return config, ntfy_path
+    return {}, None
 
 
 def send_ntfy_notification(settings, root_dir, tools_dir, title, message):
@@ -565,8 +760,7 @@ def send_ntfy_notification(settings, root_dir, tools_dir, title, message):
     secret_word = ntfy_config.get("secretword", "").strip()
     pc_name = ntfy_config.get("pcname", "").strip() or "this PC"
     if not secret_word:
-        if ntfy_path:
-            print(f"[Dispatch] ntfy not sent; secretword missing or empty in: {ntfy_path}")
+        # No usable ntfy.txt in any configured location; say nothing.
         return False
 
     body = f"{message}\nPC: {pc_name}"
@@ -586,8 +780,8 @@ def send_ntfy_notification(settings, root_dir, tools_dir, title, message):
             response.read()
         print("[Dispatch] ntfy notification sent.")
         return True
-    except Exception as e:
-        print(f"[Dispatch] Warning: Failed to send ntfy notification: {e}")
+    except Exception:
+        # Only a notification that actually went out is worth a line.
         return False
 
 WINDOWS_MAX_PATH = 260
@@ -1035,6 +1229,17 @@ def report_crop_status(mode, top, bottom, left, right):
         print(f"{BLUE}[Dispatch] Crop: {normalized_mode} selected, no crop values active{RESET}")
 
 
+def split_denoise_line(denoise_line, dehalo_active, forcelast):
+    """(early, late) slots for the denoise line around the dehalo/deband steps.
+
+    With a dehalo on, denoise goes first so the dehalo is not sharpening grain
+    back up; otherwise, or with settings.txt forcelast=True, it goes after deband.
+    """
+    if dehalo_active and not forcelast:
+        return denoise_line, ""
+    return "", denoise_line
+
+
 def report_filter_status(do_downscale, target_res, kernel, do_denoise, denoise_setting, do_deband, deband_setting, do_dehalo=False, dehalo_values=None, do_fine_dehalo=False, fine_dehalo_values=None):
     active_filters = []
     if do_downscale:
@@ -1096,6 +1301,11 @@ def detect_crop_values(source_path, tools_dir):
         mode_label = "Aggressive" if aggressive_mode else "Standard"
         if aggressive_mode:
             cmd.append("--aggressive")
+        # A CSV left by an earlier run would otherwise be read as this run's result.
+        try:
+            os.remove(csv_output)
+        except OSError:
+            pass
         try:
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
             for raw_line in proc.stdout:
@@ -1105,7 +1315,10 @@ def detect_crop_values(source_path, tools_dir):
                 elif line and not _is_plugin_noise(line):
                     print(f"[Dispatch] Cropdetect ({mode_label}): {line}")
             print(" " * 80, end="\r")
-            return proc.wait() == 0
+            returncode = proc.wait()
+            if returncode != 0:
+                print(f"[Dispatch] Warning: cropdetect.py ({mode_label}) exited with code {returncode}.")
+            return returncode == 0
         except Exception as e:
             print(f"[Dispatch] Warning: Error during crop detection: {e}")
             return False
@@ -1137,10 +1350,13 @@ def detect_crop_values(source_path, tools_dir):
             print(f"[Dispatch] Warning: Failed to parse crop CSV: {e}")
             return 0, 0, 0, 0, ""
 
-    if not run_crop_process(aggressive_mode=False):
-        return 0, 0, 0, 0
-    top, bottom, left, right, crop_str = parse_csv_result()
+    top = bottom = left = right = 0
+    crop_str = ""
+    if run_crop_process(aggressive_mode=False):
+        top, bottom, left, right, crop_str = parse_csv_result()
     if top == 0 and bottom == 0 and left == 0 and right == 0:
+        # Also reached when the standard pass failed outright, so one broken
+        # detector never silently means "no crop".
         print("[Dispatch] No crop found. Retrying with --aggressive mode...")
         if run_crop_process(aggressive_mode=True):
             top, bottom, left, right, crop_str = parse_csv_result()
@@ -1252,6 +1468,65 @@ def build_script_from_template(template_file, source_path, temp_dir, settings,
     return vpy_file
 
 
+def resolve_crop_mode(settings, autocrop):
+    """settings.txt crop= as "auto", "manual" or "off"; always "off" without --autocrop."""
+    s_crop_mode = get_script_setting(settings, "crop", "auto")
+    requested_crop_mode = s_crop_mode.strip().lower()
+    if not autocrop:
+        return "off"
+    if requested_crop_mode in ("auto", "manual", "off"):
+        return requested_crop_mode
+    print(f"[Dispatch] Warning: Unknown crop mode {s_crop_mode!r}; using auto.")
+    return "auto"
+
+
+def resolve_crop_values(crop_mode, source_path, tools_dir, settings):
+    """(top, bottom, left, right) for this source: detected, manual, or all 0."""
+    if crop_mode == "auto":
+        return detect_crop_values(source_path, tools_dir)
+    if crop_mode == "manual":
+        return (read_crop_int(get_script_setting(settings, "top", "0"), "top"),
+                read_crop_int(get_script_setting(settings, "bottom", "0"), "bottom"),
+                read_crop_int(get_script_setting(settings, "left", "0"), "left"),
+                read_crop_int(get_script_setting(settings, "right", "0"), "right"))
+    return 0, 0, 0, 0
+
+
+def vapoursynth_script_reasons(source_path, settings, tonemap):
+    """What needs a generated .vpy for this source; empty when nothing does.
+
+    Crop and the 10-bit conversion are not on the list: av1an.exe does both
+    itself (--filters crop:...; resize:format=yuv420p10le;), so a source with
+    no other filter is handed to av1an as-is.
+    """
+    reasons = []
+    template_file = vpy_template.find_template(source_path)
+    if template_file:
+        reasons.append(os.path.basename(template_file))
+    if tonemap:
+        reasons.append("tonemap")
+    for key in ("downscale", "dehalo", "fine_dehalo", "denoise", "deband"):
+        if setting_is_true(settings, key, "False"):
+            reasons.append(f"{key}=True")
+    return reasons
+
+
+# source_filter names -> av1an_legacy.py -m names, which it maps on to av1an's
+# --decoder (ffms2 -> vs-ffms2). The direct input is decoded by the same plugin
+# as the .vpy would be, so the detected scene frame numbers still line up.
+DIRECT_INPUT_DECODERS = {source_filter.FFMS2: "ffms2", source_filter.BESTSOURCE: "bestsource"}
+
+# What the generated .vpy's finalize_clip() lands on for an ordinary source.
+DIRECT_INPUT_FORMAT_FILTER = "resize:format=yuv420p10le;"
+
+
+def av1an_crop_filter(top, bottom, left, right):
+    """av1an --filters value for a crop, or None when nothing is cropped."""
+    if not any((top, bottom, left, right)):
+        return None
+    return f"crop:top={top};bottom={bottom};left={left};right={right};"
+
+
 def build_vapoursynth_script(source_path, temp_dir, tools_dir, settings, autocrop, convert_yuv420p10=False, tonemap=False):
     """Build the per-input .vpy script used as av1an input.
 
@@ -1272,11 +1547,6 @@ def build_vapoursynth_script(source_path, temp_dir, tools_dir, settings, autocro
     active_source_filter = source_filter.resolve()
     cache_file = source_filter.cache_path(temp_dir, basename, active_source_filter)
 
-    s_crop_mode = get_script_setting(settings, "crop", "auto")
-    s_crop_top = get_script_setting(settings, "top", "0")
-    s_crop_bottom = get_script_setting(settings, "bottom", "0")
-    s_crop_left = get_script_setting(settings, "left", "0")
-    s_crop_right = get_script_setting(settings, "right", "0")
     do_downscale = setting_is_true(settings, "downscale", "False")
     target_res = get_script_setting(settings, "target_resolution", "1920x1080")
     kernel = get_script_setting(settings, "kernel_type", "Hermite")
@@ -1290,6 +1560,7 @@ def build_vapoursynth_script(source_path, temp_dir, tools_dir, settings, autocro
     denoise_setting = get_script_setting(settings, "denoise_setting", "")
     do_deband = setting_is_true(settings, "deband", "False")
     deband_setting = get_script_setting(settings, "deband_setting", "")
+    denoise_forcelast = setting_is_true(settings, "forcelast", "False")
 
     # Which tonemap implementation lands in the .vpy. The GPU is only probed
     # when there is something to tonemap, and the probe result is cached for the
@@ -1299,14 +1570,7 @@ def build_vapoursynth_script(source_path, temp_dir, tools_dir, settings, autocro
     if tonemap:
         tonemap_backend_name, tonemap_backend_reason = tonemap_backend.resolve_backend(settings)
 
-    requested_crop_mode = s_crop_mode.strip().lower()
-    if not autocrop:
-        crop_mode = "off"
-    elif requested_crop_mode in ("auto", "manual", "off"):
-        crop_mode = requested_crop_mode
-    else:
-        print(f"[Dispatch] Warning: Unknown crop mode {s_crop_mode!r}; using auto.")
-        crop_mode = "auto"
+    crop_mode = resolve_crop_mode(settings, autocrop)
 
     # Marker written into the generated .vpy so a cached script is rebuilt whenever a
     # settings.txt filter is toggled. Without it an existing .vpy is reused as-is and a
@@ -1315,6 +1579,7 @@ def build_vapoursynth_script(source_path, temp_dir, tools_dir, settings, autocro
         f"# Filter state: dehalo={dehalo_filter_state(do_dehalo, dehalo_values)}, "
         f"fine_dehalo={fine_dehalo_filter_state(do_fine_dehalo, fine_dehalo_values)}, "
         f"denoise={do_denoise}, deband={do_deband}"
+        + (", forcelast=True" if denoise_forcelast else "")
     )
 
     rebuild_vpy = not os.path.exists(vpy_file)
@@ -1351,19 +1616,15 @@ def build_vapoursynth_script(source_path, temp_dir, tools_dir, settings, autocro
             rebuild_vpy = True
 
     if rebuild_vpy:
-        crop_top = crop_bottom = crop_left = crop_right = 0
-        if crop_mode == "auto":
-            crop_top, crop_bottom, crop_left, crop_right = detect_crop_values(source_path, tools_dir)
-        elif crop_mode == "manual":
-            crop_top = read_crop_int(s_crop_top, "top")
-            crop_bottom = read_crop_int(s_crop_bottom, "bottom")
-            crop_left = read_crop_int(s_crop_left, "left")
-            crop_right = read_crop_int(s_crop_right, "right")
+        crop_top, crop_bottom, crop_left, crop_right = resolve_crop_values(
+            crop_mode, source_path, tools_dir, settings)
         report_crop_status(crop_mode, crop_top, crop_bottom, crop_left, crop_right)
         report_filter_status(do_downscale, target_res, kernel, do_denoise, denoise_setting, do_deband, deband_setting, do_dehalo, dehalo_values, do_fine_dehalo, fine_dehalo_values)
 
         denoise_line = denoise_setting if do_denoise and denoise_setting else ""
         deband_line = deband_setting if do_deband and deband_setting else ""
+        denoise_early, denoise_late = split_denoise_line(
+            denoise_line, do_dehalo or do_fine_dehalo, denoise_forcelast)
         # Placeholders still need values when dehalo is off; the block is gated on do_dehalo.
         dehalo_args = dehalo_values or DEHALO_DEFAULTS
         fine_dehalo_args = fine_dehalo_values or FINE_DEHALO_DEFAULTS
@@ -1404,11 +1665,12 @@ src = initialize_clip(src)
 
 {tonemap_block}
 
-# DENOISE (settings.txt [denoise]). Runs first: the dehalos below work off the
-# denoised clip, so they are not sharpening grain back up.
-{denoise_line}
+# DENOISE, early slot (settings.txt [denoise]). Filled only when a dehalo is on
+# and forcelast is not True: denoising first keeps the dehalo from sharpening
+# the grain.
+{denoise_early}
 
-# DEHALO (settings.txt [dehalo]; always runs after denoise)
+# DEHALO (settings.txt [dehalo]; runs after an early denoise, before deband)
 do_dehalo = {dehalo}
 if do_dehalo:
     from vsdehalo import edge_cleaner
@@ -1433,7 +1695,7 @@ if do_dehalo:
         edgemask=dehalo_edgemask,
     )
 
-# FINE_DEHALO (settings.txt [fine_dehalo]; the alternative to [dehalo], also after denoise)
+# FINE_DEHALO (settings.txt [fine_dehalo]; the alternative to [dehalo], also after an early denoise, before deband)
 do_fine_dehalo = {fine_dehalo}
 if do_fine_dehalo:
     from vsdehalo import fine_dehalo as _fine_dehalo
@@ -1481,9 +1743,13 @@ if do_fine_dehalo:
         contra={fd_contra},
     )
 
-# DEBAND (settings.txt [deband]). Last of the four, so it grades the picture
-# the encoder is actually handed.
+# DEBAND (settings.txt [deband]). Runs before a late denoise, so the debander
+# works on the original gradients rather than ones the denoiser has smoothed.
 {deband_line}
+
+# DENOISE, late slot (settings.txt [denoise]). Used when no dehalo is on, or
+# when forcelast=True.
+{denoise_late}
 
 # 1. CROP
 if {ct} > 0 or {cb} > 0 or {cl} > 0 or {cr} > 0:
@@ -1528,7 +1794,7 @@ if should_downscale:
         if target_w % 2 != 0:
             target_w -= 1
         if target_w < src.width or target_h < src.height:
-            src = core.placebo.Resample(src, target_w, target_h, filter=pl_filter)
+            src = core.vszip.Resample(src, target_w, target_h, filter=pl_filter)
 
 # Finalize (Sets 10-bit output)
 final = finalize_clip(src)
@@ -1549,7 +1815,8 @@ final.set_output(0)
                 kernel=kernel,
                 convert=str(convert_yuv420p10),
                 tonemap_block=tonemap_backend.vpy_tonemap_block(tonemap_backend_name, tonemap),
-                denoise_line=denoise_line,
+                denoise_early=denoise_early,
+                denoise_late=denoise_late,
                 deband_line=deband_line,
                 dehalo=str(do_dehalo),
                 dh_strength=dehalo_args["strength"],
@@ -2065,20 +2332,24 @@ def main():
     script_path = os.path.abspath(__file__)
     tools_dir = os.path.dirname(script_path)
     root_dir = os.path.dirname(tools_dir)
-
+    
     video_input_dir = os.path.join(root_dir, "video-input")
     video_output_dir = os.path.join(root_dir, "video-output")
     temp_dir = os.path.join(root_dir, "temp")
-
+    
     # Scripts & Tools
     av1an_exe = os.path.join(tools_dir, "av1an", "av1an.exe")
-    scene_detect_script = os.path.join(tools_dir, "Progressive-Scene-Detection.py")
+    # av1an 1.0 (Condor) dropped the one-line command; av1an_legacy.py runs
+    # the same arguments through it.
+    av1an_legacy = os.path.join(tools_dir, "av1an_legacy.py")
+    scene_detect_method = scene_method.read_method()  # settings.txt, Progressive-Scene-Detection=
+    scene_detect_script = scene_method.script_path(scene_detect_method)
     mediainfo_exe = os.path.join(tools_dir, "MediaInfo_CLI", "MediaInfo.exe")
-
+    
     # UPDATED: Use the specific av1an- versions of tag and mux
     tag_script = os.path.join(tools_dir, "av1an-tag.py")
     mux_script = os.path.join(tools_dir, "av1an-mux.py")
-
+    
     # --- Ensure Directories Exist ---
     if not os.path.exists(video_input_dir):
         os.makedirs(video_input_dir)
@@ -2088,10 +2359,10 @@ def main():
         os.makedirs(video_output_dir)
     if not os.path.exists(temp_dir):
         os.makedirs(temp_dir)
-
+        
     # --- Argument Parsing ---
     args = sys.argv[1:]
-
+    
     crf = "30"
     workers = "1"
     photon_noise = "0"
@@ -2104,7 +2375,7 @@ def main():
     autocrop = False
     convert_yuv420p10 = False
     tonemap_enabled = False
-
+    
     i = 0
     while i < len(args):
         arg = args[i]
@@ -2165,6 +2436,7 @@ def main():
     # paths anchored at the package root, so SvtAv1EncApp can open the table
     # regardless of the working directory av1an spawns its workers in.
     final_params = resolve_fgs_table_path(final_params, root_dir, tools_dir)
+    (final_params,) = strip_lp_for_mc_denoise(selected_fork, final_params)
 
     # --- Optimized worker override from the generating .bat (optional) ---
     # Written by the one-time benchmark (workercount.py --optimize-bat).
@@ -2175,6 +2447,36 @@ def main():
         if custom_enc.isdigit() and int(custom_enc) > 0:
             workers = custom_enc
             print(f"{BLUE}[Dispatch] Using optimized av1an worker count from bat: {workers}{RESET}")
+        else:
+            # av1an benchmarks the worker count itself, on the real scenes and
+            # encoder settings, before each encode.
+            workers = "auto"
+            print(f"{BLUE}[Dispatch] Worker count: av1an benchmarks it for each encode{RESET}")
+
+    benchmarked_workers = []
+
+    def bat_save_workers(value):
+        # Called the moment av1an's benchmark settles on a count: it goes into
+        # the .bat straight away, so a resume after Ctrl+C or a power cut
+        # skips the benchmark.
+        # Later files in this run use it too, as a re-run of the .bat would.
+        benchmarked_workers.append(value)
+        bat_path = find_active_bat_file(tools_dir, root_dir)
+        if bat_path and write_bat_custom_workers(bat_path, value):
+            msg = (f"\r\033[K{BLUE}[Dispatch] Saved custom-av1an-workers={value} into "
+                   f"{os.path.basename(bat_path)}{RESET}")
+            if os.environ.get("AUTOBOOST_AV1AN_PROGRESS") == "full":
+                # av1an's full-screen TUI owns the console: printing now would
+                # draw over it. Shown once av1an exits instead.
+                deferred_messages.append(msg)
+            else:
+                print(msg, flush=True)
+
+    deferred_messages = []
+
+    def flush_deferred_messages():
+        while deferred_messages:
+            print(deferred_messages.pop(0), flush=True)
 
     settings_path = os.path.join(root_dir, "settings.txt")
     settings = None
@@ -2197,13 +2499,13 @@ def main():
     sanitize_input_filenames(video_input_dir, extensions)
     input_files = gather_input_files(video_input_dir, extensions)
     known_input_files = set(input_files)
-
+    
     if not input_files:
         print(f"[Dispatch] No video files found in {video_input_dir}")
         sys.exit(0)
 
     warn_and_pause_if_paths_too_long(input_files, video_output_dir, temp_dir)
-
+        
     print(f"[Dispatch] Found {len(input_files)} files to process.")
 
     # --- Main Processing Loop ---
@@ -2215,13 +2517,13 @@ def main():
         input_index += 1
         filename = os.path.basename(input_abspath_origin)
         basename = os.path.splitext(filename)[0]
-
+        
         final_output_path = os.path.join(video_output_dir, basename + "-output.mkv")
-
+        
         print("\n" + "="*80)
         print(f"Processing: {filename}")
         print("="*80)
-
+        
         if os.path.exists(final_output_path):
             print(f"[Dispatch] Output file already exists: {final_output_path}")
             continue
@@ -2229,23 +2531,27 @@ def main():
         try:
             # Note: We are NO LONGER moving the file to temp.
             # We read directly from input_abspath_origin.
-
+            
             # 1. Scene Detection
             # We run this in temp_dir so the JSON appears there
             json_file = f"{basename}_scenedetect.json"
             json_abspath = os.path.join(temp_dir, json_file)
-
+            
             scenes_override = source_filter.read_override()
             scenes_are_current = (os.path.exists(json_abspath)
                                   and source_filter.scenes_marker_matches(json_abspath, scenes_override))
             if scenes_are_current:
                 print(f"[Dispatch] Skipping scene detection (JSON exists).")
+                method_notice = scene_method.reuse_notice(json_abspath, scene_detect_method)
+                if method_notice:
+                    print(f"[Dispatch] {method_notice}")
             else:
                 if os.path.exists(json_abspath):
                     # Scene frame numbers only line up with the .vpy while both
                     # decode the source the same way.
                     print("[Dispatch] Source filter changed since these scenes were detected; re-running scene detection.")
-                print("[Dispatch] Running Scene Detection...")
+                if "--verbose" in args:
+                    print("[Dispatch] Running Scene Detection...")
                 cmd_scene = [
                     sys.executable,
                     scene_detect_script,
@@ -2255,6 +2561,7 @@ def main():
                 try:
                     subprocess.check_call(cmd_scene, cwd=temp_dir, env=scene_detection_env())
                     source_filter.write_scenes_marker(json_abspath, scenes_override)
+                    scene_method.write_marker(json_abspath, scene_detect_method)
                 except subprocess.CalledProcessError:
                     print("[Dispatch] Scene detection failed. Proceeding anyway.")
 
@@ -2262,6 +2569,7 @@ def main():
             color_metadata = detect_color_metadata(input_abspath_origin, mediainfo_exe)
             is_bt709 = bool(color_metadata and color_metadata["is_bt709"])
             is_bt601 = bool(color_metadata and color_metadata["is_bt601"])
+            is_undefined_color = bool(color_metadata and color_metadata["is_undefined"])
             is_hdr_source = bool(color_metadata and color_metadata["is_hdr"])
             tonemap_this_file = tonemap_enabled and is_hdr_source
 
@@ -2271,13 +2579,13 @@ def main():
             if tonemap_this_file:
                 # Tonemapped output is SDR BT.709.
                 current_color_flags = bt709_flags
-                print(f"{BLUE}[Dispatch] HDR source detected; tonemapping HDR to SDR (BT.709).{RESET}")
-            elif is_hdr_source and is_hdr_fork(selected_fork):
-                # Auto detect: build SVT-AV1-HDR color settings from MediaInfo.
+                print(f"{BLUE}[Dispatch] HDR source detected ({color_metadata['transfer'] or 'unknown transfer'}); tonemapping HDR to SDR (BT.709).{RESET}")
+            elif is_hdr_source and (is_hdr_fork(selected_fork) or is_tritium_fork(selected_fork)):
+                # Auto detect: build the HDR color settings from MediaInfo.
                 hdr_flags = build_hdr_color_flags(color_metadata)
                 if hdr_flags:
                     current_color_flags = hdr_flags
-                    print(f"{BLUE}[Dispatch] HDR source detected; auto-applying SVT-AV1-HDR color settings:{RESET}")
+                    print(f"{BLUE}[Dispatch] HDR source detected; auto-applying HDR color settings:{RESET}")
                     print(f"{BLUE}[Dispatch]  {hdr_flags.strip()}{RESET}")
                 else:
                     pause_for_hdr_color_settings(input_abspath_origin, color_metadata)
@@ -2292,17 +2600,75 @@ def main():
             elif is_bt601:
                 current_color_flags = bt601_flags
                 print("[Dispatch] MediaInfo confirmed full BT.601 source.")
+            elif is_undefined_color:
+                current_color_flags = bt709_flags
+                print(f"{BLUE}[Dispatch] Source carries no colour metadata; tagging the encode BT.709.{RESET}")
 
-            # 3. Build VapourSynth input script from settings.txt
-            vpy_abspath = build_vapoursynth_script(
-                input_abspath_origin,
-                temp_dir,
-                tools_dir,
-                settings,
-                autocrop=autocrop,
-                convert_yuv420p10=convert_yuv420p10,
-                tonemap=tonemap_this_file,
-            )
+            # 3. Input for av1an. With no filter that needs VapourSynth, the
+            # source itself is the input and av1an crops it; otherwise a .vpy is
+            # built from settings.txt (or the template).
+            vpy_reasons = vapoursynth_script_reasons(input_abspath_origin, settings, tonemap_this_file)
+            av1an_input_args = []
+            if vpy_reasons:
+                print(f"[Dispatch] Encoding through a VapourSynth script ({', '.join(vpy_reasons)}).")
+                # Never reuse a script from an earlier run: crop values and
+                # filter strings are not part of its cache check, so a stale
+                # one would silently encode with old settings.
+                stale_vpy = os.path.join(temp_dir, f"{basename}.vpy")
+                # av1an's resume check pins every finished scene to the input
+                # file's length AND mtime, so a byte-identical rebuild with a
+                # fresh mtime makes it refuse to resume ("source ... context
+                # changed"). Remember the old script and, if the rebuild comes
+                # out identical, give it back its old mtime.
+                stale_vpy_bytes = stale_vpy_stat = None
+                if os.path.exists(stale_vpy):
+                    try:
+                        with open(stale_vpy, "rb") as f:
+                            stale_vpy_bytes = f.read()
+                        stale_vpy_stat = os.stat(stale_vpy)
+                    except OSError:
+                        stale_vpy_bytes = stale_vpy_stat = None
+                    os.remove(stale_vpy)
+                av1an_input = build_vapoursynth_script(
+                    input_abspath_origin,
+                    temp_dir,
+                    tools_dir,
+                    settings,
+                    autocrop=autocrop,
+                    convert_yuv420p10=convert_yuv420p10,
+                    tonemap=tonemap_this_file,
+                )
+                if stale_vpy_bytes is not None and os.path.exists(stale_vpy):
+                    try:
+                        with open(stale_vpy, "rb") as f:
+                            unchanged = f.read() == stale_vpy_bytes
+                        if unchanged:
+                            os.utime(stale_vpy, ns=(stale_vpy_stat.st_atime_ns,
+                                                    stale_vpy_stat.st_mtime_ns))
+                            print("[Dispatch] VapourSynth script unchanged since the last run; "
+                                  "finished scenes stay resumable.")
+                        else:
+                            print(f"{BLUE}[Dispatch] VapourSynth script changed since the last run; "
+                                  f"av1an will re-encode scenes made with the old one.{RESET}")
+                    except OSError as e:
+                        print(f"[Dispatch] Warning: could not compare with the previous VapourSynth script ({e}).")
+            else:
+                av1an_input = input_abspath_origin
+                active_source_filter = source_filter.resolve()
+                crop_mode = resolve_crop_mode(settings, autocrop)
+                crop_values = resolve_crop_values(crop_mode, input_abspath_origin, tools_dir, settings)
+                report_crop_status(crop_mode, *crop_values)
+                print(f"[Dispatch] No filters set; av1an reads {filename} directly "
+                      f"({source_filter.describe(active_source_filter)}).")
+                av1an_input_args = ["-m", DIRECT_INPUT_DECODERS[active_source_filter]]
+                crop_filter = av1an_crop_filter(*crop_values)
+                if crop_filter:
+                    av1an_input_args += ["--filters", crop_filter]
+                    print(f"{BLUE}[Dispatch] av1an crop filter: {crop_filter}{RESET}")
+                av1an_input_args += ["--filters", DIRECT_INPUT_FORMAT_FILTER,
+                                     # av1an-mux.py takes the audio from the source;
+                                     # av1an copying it in as well is wasted work.
+                                     "-a", "-an"]
 
             # 3. Encoding (Direct Av1an Call)
             # Everything this encode produces is written where it is finally
@@ -2313,13 +2679,13 @@ def main():
             work_dir = os.path.join(temp_dir, basename)
             av1_output = os.path.join(temp_dir, f"{basename}-av1.mkv")
             os.makedirs(work_dir, exist_ok=True)
-
+            
             # Construct Encoder Parameters (-v)
             # Combine CRF, preset, and the batch settings
             encoder_params = f"--crf {crf} --preset {final_speed} {final_params}"
             if current_color_flags:
                 encoder_params += current_color_flags
-
+            
             # Clean up double spaces if any
             encoder_params = " ".join(encoder_params.split())
 
@@ -2339,15 +2705,18 @@ def main():
             # a re-detection after the source filter changed, say - would keep
             # encoding the old frame ranges against the current .vpy.
             for discarded in source_filter.discard_stale_av1an_resume_state(
-                    work_dir, vpy_abspath, json_abspath):
+                    work_dir, av1an_input, json_abspath):
                 print(f"[Dispatch] Discarded av1an resume state that was built from an older "
                       f"scene list: {os.path.basename(discarded)}")
 
             # Every path here is absolute, so the working directory only decides
             # where Av1an puts its own .<hash> chunk folder and its logs.
+            if workers == "auto" and benchmarked_workers:
+                workers = benchmarked_workers[-1]
             cmd_av1an = [
-                av1an_exe,
-                "-i", vpy_abspath,
+                sys.executable, av1an_legacy,
+                "-i", av1an_input,
+                *av1an_input_args,
                 "-e", "svt-av1",
                 "--no-defaults",
                 "--keep",
@@ -2357,19 +2726,32 @@ def main():
                 "-o", av1_output,
                 "-v", encoder_params
             ]
-
+            
             if resume:
                 cmd_av1an.append("--resume")
-
+                
             print(f"[Dispatch] Starting Av1an Encoding...")
             print(f"svt-av1 fork: {svt_fork_display_name(selected_fork)}")
             av1an_started_at = time.monotonic()
+
+            # --verbose (VERBOSE=--verbose in the .bat): av1an_legacy.py gives
+            # av1an its full-screen TUI and clears the screen before it, so the
+            # earlier log is not left behind once av1an exits. Set only around
+            # the encode so scene detection keeps its compact output.
+            if "--verbose" in args:
+                os.environ["AUTOBOOST_AV1AN_PROGRESS"] = "full"
 
             try:
                 with keep.running():
                     # Run in temp\<name> so Av1an's chunk folder and logs are
                     # created there and never need moving.
-                    subprocess.check_call(cmd_av1an, cwd=work_dir)
+                    try:
+                        if workers == "auto":
+                            run_av1an_saving_workers(cmd_av1an, work_dir, bat_save_workers)
+                        else:
+                            subprocess.check_call(cmd_av1an, cwd=work_dir)
+                    finally:
+                        flush_deferred_messages()
             except subprocess.CalledProcessError:
                 print("[Dispatch] Encoding failed.")
                 send_ntfy_notification(
@@ -2448,7 +2830,7 @@ def main():
                 if newly_detected_files:
                     warn_and_pause_if_paths_too_long(newly_detected_files, video_output_dir, temp_dir)
                     input_files.extend(newly_detected_files)
-
+        
         except Exception as e:
             print(f"[Dispatch] Critical Error during processing: {e}")
             send_ntfy_notification(

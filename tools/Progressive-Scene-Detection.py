@@ -151,6 +151,7 @@ import vapoursynth as vs
 from vapoursynth import core
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import scene_memory
 import source_filter
 
 if platform.system() == "Windows":
@@ -220,7 +221,13 @@ class OutputCapture:
     can work out why an av1an run failed after the fact. `markers` are
     recorded the moment they are seen and are therefore not lost when the
     bounded segment buffer rolls over on a long run."""
-    MARKERS = (b"FRAME MISMATCH", b"encoder crashed")
+    MARKERS = (b"FRAME MISMATCH", b"encoder crashed",
+               # av1an 1.0.0 (Condor) wording for the same out-of-memory failure
+               b"Writing encoder STDIN", b"os error 1450", b"os error 1455")
+
+    def ran_out_of_memory(self):
+        return any(self.saw(m) for m in ("FRAME MISMATCH", "Writing encoder STDIN",
+                                         "os error 1450", "os error 1455"))
 
     def __init__(self, maxlen=2000):
         self.segments = deque(maxlen=maxlen)
@@ -244,13 +251,51 @@ class OutputCapture:
     def text(self):
         return b"".join(self.segments).decode("utf-8", errors="replace")
 
-def _suppressing_pump(pipe, out_stream, capture=None):
+class QuietAv1anFilter:
+    """Line filter for the x264 based scene detection pass. That pass is a
+    full av1an encode + concatenate run, and its per-scene progress bars,
+    "[Parallel Encoder]" / "[Scene Concatenator]" JSON lines, and
+    concatenation summary would otherwise flood the console underneath this
+    script's own scene detection progress lines. Only these are forwarded:
+      - av1an_legacy.py's own "[av1an] ..." messages,
+      - anything av1an prints before its encode starts (e.g. "INFO Opening
+        input..."),
+      - errors and warnings at any time.
+    Everything is still recorded in the `OutputCapture`, so a failure can
+    print it in full. Shared by the stdout and stderr pump threads."""
+    def __init__(self):
+        self.encoding_started = False
+
+    def __call__(self, segment):
+        text = re.sub(rb"^(?:\x1b\[[0-9;]*[A-Za-z]|[\r\n ])+", b"", segment).rstrip(b"\r\n")
+        if not text:
+            return False
+        if text.startswith(b"Encoding ") or text.startswith(b"[Parallel Encoder]") \
+                or text.startswith(b"[Scene Concatenator]"):
+            self.encoding_started = True
+            return False
+        if text.startswith(b"[av1an]"):
+            return True
+        low = text.lower()
+        if b"error" in low or b"warn" in low or b"panic" in low:
+            return True
+        return not self.encoding_started
+
+def _suppressing_pump(pipe, out_stream, capture=None, forward=None):
     def emit(segment):
         low = segment.lower()
         if b"warn" in low and b"audio" in low:
             return
         if capture is not None:
             capture.append(segment)
+        if forward is not None:
+            if not forward(segment):
+                return
+            # Start on a clean line so a forwarded message does not merge
+            # with the progress line this script is redrawing in place.
+            segment = b"\r\x1b[K" + segment.lstrip(b"\r")
+            if not segment.endswith((b"\n", b"\r")):
+                segment += b"\n"
         try:
             out_stream.buffer.write(segment)
             out_stream.flush()
@@ -285,16 +330,17 @@ def _suppressing_pump(pipe, out_stream, capture=None):
         except (ValueError, OSError):
             pass
 
-def popen_suppress_audio_warns(command, capture=None):
+def popen_suppress_audio_warns(command, capture=None, forward=None):
     """Drop-in replacement for `subprocess.Popen(command, text=True)` for
     console-inheriting av1an runs. Pipes the child's stdout and stderr
     through a filter that hides WARN lines mentioning audio while passing
     all other output through to this script's own stdout/stderr.
     `poll()`, `wait()` and `returncode` work as usual. If `capture` is an
-    `OutputCapture`, the forwarded output is recorded in it as well."""
+    `OutputCapture`, the output is recorded in it as well. If `forward` is
+    given, only segments for which it returns True reach the console."""
     process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    threading.Thread(target=_suppressing_pump, args=(process.stdout, sys.stdout, capture), daemon=True).start()
-    threading.Thread(target=_suppressing_pump, args=(process.stderr, sys.stderr, capture), daemon=True).start()
+    threading.Thread(target=_suppressing_pump, args=(process.stdout, sys.stdout, capture, forward), daemon=True).start()
+    threading.Thread(target=_suppressing_pump, args=(process.stderr, sys.stderr, capture, forward), daemon=True).start()
     return process
 
 parser = argparse.ArgumentParser(prog="Progressive Scene Detection")
@@ -495,6 +541,7 @@ def _detect_bt2020_color_primaries(file: Path) -> bool:
     return False
 
 source_is_bt2020 = _detect_bt2020_color_primaries(input_file)
+core.max_cache_size = scene_memory.cache_mb(core.max_cache_size)
 
 
 # ---------------------------------------------------------------------
@@ -2056,6 +2103,20 @@ if not resume or not scene_detection_scenes_file.exists():
         scene_detection_x264_scenes["frames"] = scene_detection_x264_total_frames
         scene_detection_x264_scenes["split_scenes"] = scene_detection_x264_scenes["scenes"]
 
+        # Fit the pass to this machine's free memory, CPU and the frame size.
+        scene_detection_x264_workers, scene_detection_x264_threads, scene_detection_x264_lookahead = \
+            scene_memory.plan(zone_default.source_clip.width, zone_default.source_clip.height)
+        def scene_detection_x264_apply_plan():
+            # `split_scenes` is the same list object as `scenes`, so
+            # editing the parameter lists in place covers both.
+            for scene_detection_x264_scene in scene_detection_x264_scenes["scenes"]:
+                scene_memory.apply(scene_detection_x264_scene["zone_overrides"]["video_params"],
+                                   scene_detection_x264_threads, scene_detection_x264_lookahead)
+        scene_detection_x264_apply_plan()
+        print(f"\r\033[Kx264 based scene detection: {scene_detection_x264_workers} worker(s), "
+              f"{scene_detection_x264_threads or 'default'} threads, lookahead {scene_detection_x264_lookahead} "
+              f"({scene_memory.available_mb()} MB memory free)", flush=True)
+
         def scene_detection_write_x264_scenes():
             with scene_detection_x264_scenes_file.open("w") as scene_detection_x264_scenes_f:
                 json.dump(scene_detection_x264_scenes, scene_detection_x264_scenes_f, cls=NumpyEncoder)
@@ -2072,7 +2133,7 @@ if not resume or not scene_detection_scenes_file.exists():
         scene_detection_x264_place_cache()
 
         command = [
-            "av1an",
+            sys.executable, str(Path(__file__).resolve().parent / "av1an_legacy.py"),
             "-y"
         ]
         if verbose < 2:
@@ -2096,7 +2157,7 @@ if not resume or not scene_detection_scenes_file.exists():
             "--chunk-method", zone_default.source_provider_av1an,
             "--encoder", "x264",
             "--pix-format", "yuv420p10le",
-            "--workers", "2",
+            "--workers", str(scene_detection_x264_workers),
             "--force", "--video-params", f"[K[0m[1;3m> Progressive Scene Detection [0m[3mx264-based-scene-detection[0m[1;3m <[0m",
             "--audio-params", "-an",
             "--concat", "mkvmerge"
@@ -2104,33 +2165,18 @@ if not resume or not scene_detection_scenes_file.exists():
         scene_detection_x264_command = list(command)
         scene_detection_x264_capture = OutputCapture()
         scene_detection_x264_process = popen_suppress_audio_warns(scene_detection_x264_command,
-                                                                  capture=scene_detection_x264_capture)
+                                                                  capture=scene_detection_x264_capture,
+                                                                  forward=QuietAv1anFilter())
 
-        # Fallback for encoder crashes caused by resource exhaustion.
-        # x264 picks its own thread count (1.5x the logical processor
-        # count, so 36 on a 24-thread machine) and allocates roughly
-        # 130 MB per frame thread at 3840x2160 10-bit, about 5.2 GB per
-        # worker. Two workers plus the VapourSynth based scene detection
-        # this script runs concurrently over the same UHD source can
-        # exhaust memory; vspipe's writes into the encoder pipe then fail
-        # with EINVAL/EPIPE, x264 sees a truncated y4m frame, treats it
-        # as end of stream and exits with code 0, and av1an reports
-        #     encoder crashed: exit code: 0
-        #     FRAME MISMATCH: chunk N: x/y (actual/expected frames)
-        # Capping x264 at 8 threads per worker brings this down to about
-        # 1.5 GB per worker, so the whole pass is retried once with that
-        # cap. x264's frame-parallel lookahead is thread-count dependent,
-        # so a cut can move by a frame or two compared with an uncapped
-        # run; that is a far better outcome than losing scene detection
-        # for the file altogether, which is what happens otherwise.
-        scene_detection_x264_fallback_threads = 8
-        def scene_detection_x264_cap_threads():
-            # `split_scenes` is the same list object as `scenes`, so
-            # editing the parameter lists in place covers both.
-            for scene_detection_x264_scene in scene_detection_x264_scenes["scenes"]:
-                scene_detection_x264_video_params = scene_detection_x264_scene["zone_overrides"]["video_params"]
-                if "--threads" not in scene_detection_x264_video_params:
-                    scene_detection_x264_video_params += ["--threads", f"{scene_detection_x264_fallback_threads}"]
+        # Fallback for memory running out anyway, e.g. because another program
+        # took it after the plan was made: the pass is retried once on the
+        # smallest settings. A cut can move by a frame or two, which is far
+        # better than losing scene detection for the file altogether.
+        def scene_detection_x264_shrink():
+            global scene_detection_x264_workers, scene_detection_x264_threads, scene_detection_x264_lookahead
+            scene_detection_x264_workers, scene_detection_x264_threads, scene_detection_x264_lookahead = scene_memory.smallest()
+            scene_detection_x264_apply_plan()
+            scene_detection_x264_command[scene_detection_x264_command.index("--workers") + 1] = str(scene_detection_x264_workers)
             scene_detection_write_x264_scenes()
 
         def scene_detection_x264_reset_temp():
@@ -2192,7 +2238,7 @@ if not resume or not scene_detection_scenes_file.exists():
         for zone in zones:
             scene_detection_av1an_force_keyframes.append(str(zone["start_frame"]))
         command = [
-            "av1an",
+            sys.executable, str(Path(__file__).resolve().parent / "av1an_legacy.py"),
             "--temp", scene_detection_temp_dir.joinpath("av1an.tmp"),
             "-i", scene_detection_input_file
         ]
@@ -2363,13 +2409,13 @@ if not resume or not scene_detection_scenes_file.exists():
             # which on a UHD source is usually the machine running out of
             # memory. Retry once with the thread cap; anything else is a
             # different problem and is raised straight away.
-            if scene_detection_x264_retried or not scene_detection_x264_capture.saw("FRAME MISMATCH"):
+            if scene_detection_x264_retried or not scene_detection_x264_capture.ran_out_of_memory():
+                # av1an's own output was hidden while it ran; show it now.
+                print("\r\033[K" + scene_detection_x264_capture.text(), flush=True)
                 print("\r\033[K\033[31mav1an failed during x264 based scene detection.\033[0m", flush=True)
-                if scene_detection_x264_capture.saw("FRAME MISMATCH"):
-                    print(f"\033[31mav1an reported \"FRAME MISMATCH\", meaning x264 received fewer frames than the "
-                          f"chunk should contain. The pass was already retried with x264 capped at "
-                          f"{scene_detection_x264_fallback_threads} threads per worker, so memory pressure alone "
-                          f"does not explain it. Check that the source decodes from start to finish (for example "
+                if scene_detection_x264_capture.ran_out_of_memory():
+                    print(f"\033[31mx264 stopped before it received every frame. The pass was already retried with "
+                          f"minimal memory use. Close other programs and check free memory. Also check that the source decodes from start to finish (for example "
                           f"`vspipe --info` on it), then delete the temporary scene-detection folder before "
                           f"rerunning.\033[0m", flush=True)
                 else:
@@ -2378,11 +2424,11 @@ if not resume or not scene_detection_scenes_file.exists():
                 raise subprocess.CalledProcessError(scene_detection_x264_process.returncode, "av1an (x264 based scene detection)")
 
             scene_detection_x264_retried = True
-            print(f"\r\033[K\033[33mx264 based scene detection failed with a frame mismatch, which usually means "
-                  f"the machine ran out of memory. Retrying once with x264 capped at "
-                  f"{scene_detection_x264_fallback_threads} threads per worker.\033[0m", flush=True)
+            print(f"\r\033[K\033[33mx264 based scene detection failed, which usually means "
+                  f"the machine ran out of memory. Retrying once with "
+                  f"minimal memory use.\033[0m", flush=True)
 
-            scene_detection_x264_cap_threads()
+            scene_detection_x264_shrink()
             scene_detection_x264_reset_temp()
             scene_detection_x264_capture.clear()
             scene_detection_x264_progress_time = 0.0
@@ -2390,7 +2436,8 @@ if not resume or not scene_detection_scenes_file.exists():
             scene_detection_x264_fps = RollingFPS()
             scene_detection_x264_fps.update(0)
             scene_detection_x264_process = popen_suppress_audio_warns(scene_detection_x264_command,
-                                                                      capture=scene_detection_x264_capture)
+                                                                      capture=scene_detection_x264_capture,
+                                                                      forward=QuietAv1anFilter())
         print(f"\r\033[K{frame_print(scene_detection_x264_total_frames_print)} / 100.0% / x264 based scene detection finished / {scene_detection_x264_fps.freeze():.2f} fps", end="\n", flush=True)
 
         zones_x264_scenecut = {}
@@ -3810,7 +3857,7 @@ if metric_has_metric:
                 shutil.copy2(zone_default.source_clip_cache, probing_tmp_dir_cache)
 
         command = [
-            "av1an",
+            sys.executable, str(Path(__file__).resolve().parent / "av1an_legacy.py"),
             "-y"
         ]
         if verbose < 2:

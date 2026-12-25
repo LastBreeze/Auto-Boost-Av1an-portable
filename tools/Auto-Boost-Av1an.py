@@ -11,7 +11,7 @@
 # Av1an:             Native Windows Version (in VapourSynth folder OR in PATH)
 # SVT-AV1:           Native Windows Version
 # FFmpeg:            Windows version
-# FFVship:           Native Windows Version (portable FFVship_nvidia/FFVship_amd/FFVship_Vulkan folders) for SSIMU2 metrics
+# FFVship:           Native Windows Version (portable FFVship_nvidia/FFVship_amd folders, Vulkan = vs-hip\turbo-vship v5.1.2-turbo.1) for SSIMU2 metrics
 # vs-zip:            Required for XPSNR (Default metric) and SSIMU2 fallback
 
 # Auto-Boost-Essential
@@ -134,7 +134,7 @@ def finish_cleanly(code=0):
     os._exit(code)
 
 
-ver_str = "v3.4.5"
+ver_str = "v4"
 
 # --- TOOL PATHS HELPER ---
 def resolve_tool(portable_path_str: str, binary_name: str) -> Path:
@@ -150,25 +150,30 @@ def resolve_tool(portable_path_str: str, binary_name: str) -> Path:
     p_path = p_path.resolve()
     if p_path.exists():
         return p_path
-
+    
     # 2. Check System Path
     sys_path = shutil.which(binary_name)
     if sys_path:
         return Path(sys_path)
-
+    
     # 3. Return Portable Path (defaults to this for error handling later)
     return p_path
 
 # --- TOOL PATHS CONFIGURATION ---
 # Auto-detects between portable folder or system installed versions
 av1an_exe = resolve_tool(r"av1an\av1an.exe", "av1an")
+# av1an 1.0 (Condor) dropped the one-line command; av1an_legacy.py runs the
+# same arguments through it.
+av1an_legacy = Path(__file__).resolve().parent / "av1an_legacy.py"
 
 # FFVship replaces fssimu2 for SSIMULACRA2 metrics.
 # Benchmarking writes the selected backend/gpuThreads to tools/workercount-ssimu2.txt.
 tools_dir = Path(__file__).parent.resolve()
 ffvship_nvidia_exe = resolve_tool(r"FFVship\FFVship_nvidia\FFVship.exe", "FFVship.exe")
 ffvship_amd_exe = resolve_tool(r"FFVship\FFVship_amd\FFVship.exe", "FFVship.exe")
-ffvship_vulkan_exe = resolve_tool(r"FFVship\FFVship_Vulkan\FFVship.exe", "FFVship.exe")
+# Vulkan is turbo-vship: FFVship.exe runs in place from its own folder, which
+# must never be modified (see vship_backends.py).
+ffvship_vulkan_exe = resolve_tool(r"vs-hip\turbo-vship v5.1.2-turbo.1\FFVship.exe", "FFVship.exe")
 ffvship_config_file = tools_dir / "workercount-ssimu2.txt"
 
 # Cropdetect remains a script path, usually local to the toolset
@@ -191,6 +196,7 @@ parser.add_argument("--final-params", help="Custom final encoding parameters (SV
 parser.add_argument("--ssimu2", help = "SSIMU2 mode: auto, gpu, vs-hip, ffvship, ffvship_nvidia, ffvship_amd, ffvship_vulkan, vs-zip | If omitted, defaults to XPSNR", default=None)
 parser.add_argument("--ssimu2-cpu-workers", help = "GPU streams for FFVship or CPU workers for vs-zip | Default: 4", default="4")
 parser.add_argument("--workers", help="Number of Av1an workers | Default: 1", default=None)
+parser.add_argument("--fast-workers", help="Av1an workers for the fast pass only (the global count from tools/workercount-config.txt) | Default: same as --workers", default=None)
 parser.add_argument("--photon-noise", help="Av1an photon noise strength | Default: 0", default="0")
 parser.add_argument("--zones", help="Path to specific zones file override", default=None)
 parser.add_argument("--verbose", action='store_true', help = "Enable more verbosity | Default: not active")
@@ -299,6 +305,7 @@ s_denoise = get_script_setting(script_settings, "denoise", "False")
 s_denoise_setting = get_script_setting(script_settings, "denoise_setting", "")
 s_deband = get_script_setting(script_settings, "deband", "False")
 s_deband_setting = get_script_setting(script_settings, "deband_setting", "")
+s_denoise_forcelast = get_script_setting(script_settings, "forcelast", "")
 
 # Normalize boolean string
 do_downscale_bool = s_downscale.lower() == "true"
@@ -306,6 +313,7 @@ do_dehalo_bool = s_dehalo.lower() == "true"
 do_fine_dehalo_bool = s_fine_dehalo.lower() == "true"
 do_denoise_bool = s_denoise.lower() == "true"
 do_deband_bool = s_deband.lower() == "true"
+do_denoise_forcelast_bool = s_denoise_forcelast.strip().lower() == "true"
 
 # Dehalo values are written straight into the generated .vpy, so they are
 # validated here instead of trusting whatever is in settings.txt.
@@ -620,6 +628,12 @@ else:
     final_pass_workers = av1an_workers_arg
     fast_pass_workers = av1an_workers_arg
 
+# The fast pass always uses the global worker count when the dispatcher gives
+# one; --workers (the .bat's own value, or auto) is for the final pass only.
+fast_workers_arg = str(args.fast_workers or "").strip()
+if fast_workers_arg.isdigit() and int(fast_workers_arg) > 0:
+    fast_pass_workers = fast_workers_arg
+
 photon_noise_val = int(args.photon_noise)
 
 
@@ -685,7 +699,7 @@ if stage != 0 and resume:
     raise SystemExit(1)
 
 if os.path.exists(tmp_dir):
-    if resume and os.path.exists(stage_file):
+    if resume and os.path.exists(stage_file): 
         with open(stage_file, "r") as file:
             lines = file.readlines()
             stage_resume = int(lines[0].strip())
@@ -776,9 +790,12 @@ class PlainTimeElapsedColumn(TimeElapsedColumn):
 
 
 class PlainTimeRemainingColumn(TimeRemainingColumn):
-    """Remaining time in the default color instead of rich's cyan."""
+    """Remaining time in the default color instead of rich's cyan. Blank for
+    tasks created with hide_eta=True."""
 
     def render(self, task):
+        if task.fields.get("hide_eta"):
+            return Text("")
         text = super().render(task)
         text.style = ""
         return text
@@ -798,6 +815,31 @@ class PhaseRenderable:
         return self.progress
 
 
+class EtaHeaderProgress(Progress):
+    """Progress whose table shows a header row: blank everywhere except
+    "eta" above the countdown (time remaining) column. Only the first bar
+    display of the run gets the header; later bars line up under it."""
+
+    _header_shown = False
+
+    def __init__(self, *args, **kwargs):
+        # Set before super().__init__: rich builds the table during __init__.
+        self._show_header = not EtaHeaderProgress._header_shown
+        EtaHeaderProgress._header_shown = True
+        super().__init__(*args, **kwargs)
+
+    def make_tasks_table(self, tasks):
+        table = super().make_tasks_table(tasks)
+        if not self._show_header:
+            return table
+        table.show_header = True
+        for column, source in zip(table.columns, self.columns):
+            column.header = "eta" if isinstance(source, TimeRemainingColumn) else ""
+            if isinstance(source, TimeRemainingColumn):
+                column.justify = "right"
+        return table
+
+
 def essential_style_progress(fps_column=None, indeterminate=False):
     """Progress bar with the same appearance Auto-Boost-Essential uses.
     Percentage, fps and time readouts use the default (white) color, and the
@@ -813,7 +855,7 @@ def essential_style_progress(fps_column=None, indeterminate=False):
         columns.append("{task.percentage:>3.0f}%")
         columns.append(fps_column if fps_column is not None else TaskSpeedFPSColumn())
         columns.extend([PlainTimeElapsedColumn(), PlainTimeRemainingColumn()])
-    return Progress(*columns, console=console)
+    return EtaHeaderProgress(*columns, console=console)
 
 
 @contextmanager
@@ -932,69 +974,190 @@ def read_av1an_done_json(path):
     return total, completed
 
 
+WORKER_COUNT_EXPLANATION = (
+    "Testing how many pieces of your video your computer can encode at the same time.\n"
+    "It tries 1, then 2, then 3 and so on, until adding more stops helping."
+)
+
+
+def _av1an_scene_frames(av1an_cmd, run_cwd):
+    """Frame count of each scene in the scenes file given with -s, in scene
+    order (av1an's [Parallel Encoder][Scene Size] scene_index). [] if unknown."""
+    try:
+        path = av1an_cmd[av1an_cmd.index("-s") + 1]
+    except (ValueError, IndexError):
+        return []
+    path = os.path.join(str(run_cwd), str(path))
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        scenes = data.get("split_scenes") or data.get("scenes") or []
+        frames = [int(s["end_frame"]) - int(s["start_frame"]) for s in scenes]
+        return [n for n in frames if n > 0]
+    except Exception:
+        return []
+
+
+def _av1an_auto_workers(av1an_cmd):
+    for flag in ("-w", "--workers"):
+        if flag in av1an_cmd:
+            i = av1an_cmd.index(flag)
+            return i + 1 < len(av1an_cmd) and str(av1an_cmd[i + 1]).lower() == "auto"
+    return True
+
+
+def _rolling_fps(samples, now, completed, window):
+    samples.append((now, completed))
+    while samples and now - samples[0][0] > window:
+        samples.popleft()
+    if len(samples) >= 2:
+        dt = samples[-1][0] - samples[0][0]
+        df = samples[-1][1] - samples[0][1]
+        # Under a second of samples is a burst (e.g. resumed scenes reported
+        # all at once), not a speed: dividing by it gives absurd fps.
+        if dt >= 1.0 and df > 0:
+            return df / dt
+    return None
+
+
 def run_av1an_with_simple_progress(av1an_cmd, run_cwd, description, explanation):
-    """Run av1an behind a single Essential-style progress bar with a short
-    explanation underneath. Progress advances as av1an chunks complete, read
-    from av1an's done.json inside its temporary folder, with a rolling fps
-    readout on the right side of the bar.
+    """Run av1an behind Essential-style progress bars with a short explanation
+    underneath.
+
+    With --workers auto, av1an first benchmarks the worker count. That phase
+    gets its own bar ("Testing worker count: N", one bar reused for every
+    trial, no eta) and its own explanation; the pass's bar and explanation
+    appear only once the real encode starts. Encode progress advances as av1an
+    reports finished scenes ([Parallel Encoder][Scene Size] lines), sized from
+    the -s scenes file.
 
     Returns the av1an return code."""
     progress = essential_style_progress(fps_column=SimpleFPSColumn())
-    task = progress.add_task(simple_description(description), total=None, fps=None)
+    bench_task = progress.add_task(simple_description("Testing worker count"),
+                                   total=None, fps=None, visible=False, hide_eta=True)
+    scene_frames = _av1an_scene_frames(av1an_cmd, run_cwd)
+    encode_total = sum(scene_frames) or None
+    auto_workers = _av1an_auto_workers(av1an_cmd)
+    task = progress.add_task(simple_description(description), total=encode_total,
+                             fps=None, visible=not auto_workers)
     renderable = PhaseRenderable(progress, explanation)
+    if auto_workers:
+        # Nothing is shown until av1an says whether it benchmarks or reuses a
+        # saved worker count.
+        renderable.show_explanation = False
     other_lines = collections.deque(maxlen=40)
-    stop_event = threading.Event()
-    started_wall_time = time.time()
+    lock = threading.Lock()
+    state = {"phase": "wait" if auto_workers else "encode", "worker": None,
+             "bench_samples": collections.deque(), "encode_samples": collections.deque(),
+             "done_scenes": set(), "encode_frames": 0,
+             "encode_start": None if auto_workers else time.monotonic()}
 
-    def watch_done_json():
-        samples = collections.deque()
-        done_path = None
-        while not stop_event.wait(1.0):
-            if done_path is None or not os.path.isfile(done_path):
-                done_path = find_av1an_done_json(run_cwd, started_wall_time - 1.0)
-                if done_path is None:
-                    continue
-            info = read_av1an_done_json(done_path)
-            if info is None:
-                continue
-            total, completed = info
-            now = time.monotonic()
-            samples.append((now, completed))
-            while samples and now - samples[0][0] > 120.0:
-                samples.popleft()
-            fps = None
-            if len(samples) >= 2:
-                elapsed = samples[-1][0] - samples[0][0]
-                frames = samples[-1][1] - samples[0][1]
-                if elapsed > 0 and frames > 0:
-                    fps = frames / elapsed
-            progress.update(task, total=total, completed=completed, fps=fps)
+    def start_benchmark():
+        if state["phase"] == "wait":
+            state["phase"] = "bench"
+            progress.update(bench_task, visible=True)
+            renderable.explanation = WORKER_COUNT_EXPLANATION
+            renderable.show_explanation = True
+
+    def start_encode():
+        if state["phase"] == "encode":
+            return
+        if state["phase"] == "bench":
+            # The benchmark is over: drop its bar entirely.
+            progress.update(bench_task, visible=False)
+        state["phase"] = "encode"
+        state["encode_start"] = time.monotonic()
+        progress.update(task, visible=True)
+        renderable.explanation = explanation
+        renderable.show_explanation = explanation is not None
+
+    def handle_benchmark_event(payload):
+        try:
+            event = json.loads(payload)
+        except Exception:
+            return
+        if not isinstance(event, dict) or len(event) != 1:
+            return
+        kind, data = next(iter(event.items()))
+        if kind != "Progress" or not isinstance(data, dict):
+            return
+        worker = data.get("worker")
+        current = data.get("current_frame", 0) or 0
+        total = data.get("total_frames") or None
+        if worker != state["worker"]:
+            state["worker"] = worker
+            state["bench_samples"].clear()
+            progress.reset(bench_task, total=total, completed=current, fps=None, hide_eta=True,
+                           description=simple_description(f"Testing worker count: {worker}"))
+        fps = _rolling_fps(state["bench_samples"], time.monotonic(), current, 30.0)
+        progress.update(bench_task, total=total, completed=current, fps=fps)
+
+    def handle_scene_size(payload):
+        try:
+            data = json.loads(payload)["SceneSize"]
+            index = int(data["scene_index"])
+        except Exception:
+            return
+        if index in state["done_scenes"]:
+            return
+        state["done_scenes"].add(index)
+        if 0 <= index < len(scene_frames):
+            state["encode_frames"] += scene_frames[index]
+        completed = state["encode_frames"] if encode_total else len(state["done_scenes"])
+        now = time.monotonic()
+        start = state["encode_start"]
+        if start is not None and now - start < 2.0:
+            # Scenes reported right at the start were finished by an earlier
+            # run (--resume): count them, but keep them out of the fps.
+            state["encode_samples"].clear()
+            state["encode_samples"].append((now, state["encode_frames"]))
+            progress.update(task, completed=completed)
+            return
+        fps = _rolling_fps(state["encode_samples"], time.monotonic(),
+                           state["encode_frames"], 120.0) if encode_total else None
+        progress.update(task, completed=completed, fps=fps)
+
+    def handle_line(line):
+        with lock:
+            if line.startswith("[Benchmarker]"):
+                start_benchmark()
+                if state["phase"] == "bench" and line.startswith("[Benchmarker][Progress]"):
+                    handle_benchmark_event(line.split("]", 2)[-1].strip())
+                return
+            if "benchmarking the worker count" in line:
+                start_benchmark()
+            elif ("selected" in line and "workers" in line and line.startswith("[av1an]")) \
+                    or "using the worker count av1an benchmarked" in line \
+                    or "worker benchmark failed" in line \
+                    or line.startswith("[Parallel Encoder]"):
+                start_encode()
+            if line.startswith("[Parallel Encoder][Scene Size]"):
+                handle_scene_size(line.split("]", 2)[-1].strip())
+            other_lines.append(line)
 
     proc = subprocess.Popen(av1an_cmd, cwd=run_cwd,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     reader = threading.Thread(target=stream_subprocess_lines,
-                              args=(proc, other_lines.append), daemon=True)
-    watcher = threading.Thread(target=watch_done_json, daemon=True)
+                              args=(proc, handle_line), daemon=True)
     try:
         with Live(renderable, console=console, refresh_per_second=8) as live:
             reader.start()
-            watcher.start()
             try:
                 returncode = proc.wait()
+                reader.join(timeout=3)
                 if returncode == 0:
-                    final_total = progress.tasks[0].total
-                    if final_total:
-                        progress.update(task, completed=final_total)
-                    else:
-                        progress.update(task, total=1, completed=1)
+                    with lock:
+                        start_encode()
+                        final_total = progress.tasks[1].total
+                        if final_total:
+                            progress.update(task, completed=final_total)
+                        else:
+                            progress.update(task, total=1, completed=1)
             finally:
-                stop_event.set()
-                watcher.join(timeout=3)
                 reader.join(timeout=3)
                 renderable.show_explanation = False
                 live.refresh()
     except KeyboardInterrupt:
-        stop_event.set()
         try:
             proc.wait(timeout=5)
         except Exception:
@@ -1100,13 +1263,13 @@ def detect_crop_values(source_path: Path) -> tuple[int, int, int, int]:
     console.print("Detecting crop values via cropdetect.py...")
     # Just show filename, not the scary long path
     console.print(f"[cyan]{source_path.name}[/cyan]")
-
+    
     if not cropdetect_script.exists():
         console.print(f"[red]cropdetect.py not found at {cropdetect_script}. Proceeding with 0 crop.[/red]")
         return 0, 0, 0, 0
-
+    
     csv_output = source_path.parent / f"{source_path.stem}_crop.csv"
-
+    
     def run_crop_process(aggressive_mode: bool) -> bool:
         # We use --progress-mode to get machine-readable updates
         cmd = [
@@ -1115,14 +1278,14 @@ def detect_crop_values(source_path: Path) -> tuple[int, int, int, int]:
             str(source_path),
             "--out", str(csv_output),
             "--samples", "3",
-            "--progress-mode"
+            "--progress-mode" 
         ]
-
+        
         mode_label = "Standard"
         if aggressive_mode:
             cmd.append("--aggressive")
             mode_label = "Aggressive"
-
+            
         # Run process and stream output to update progress bar
         try:
             with Progress(
@@ -1134,13 +1297,13 @@ def detect_crop_values(source_path: Path) -> tuple[int, int, int, int]:
                 console=console
             ) as progress:
                 task = progress.add_task(f"[green]Sampling ({mode_label})...", total=100)
-
+                
                 # Popen allows real-time output reading
                 with subprocess.Popen(
-                    cmd,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
+                    cmd, 
+                    stdout=subprocess.PIPE, 
+                    stderr=subprocess.STDOUT, 
+                    text=True, 
                     encoding='utf-8'
                 ) as proc:
                     for line in proc.stdout:
@@ -1156,7 +1319,7 @@ def detect_crop_values(source_path: Path) -> tuple[int, int, int, int]:
                             # Only show other lines if verbose is on
                             # This keeps the main UI clean
                             console.print(f"[dim]{line}[/dim]")
-
+                    
                     # Check return code
                     if proc.wait() != 0:
                         console.print(f"[red]Crop detection ({mode_label}) finished with errors.[/red]")
@@ -1171,7 +1334,7 @@ def detect_crop_values(source_path: Path) -> tuple[int, int, int, int]:
         if not csv_output.exists():
             console.print(f"[yellow]Crop CSV not found after execution.[/yellow]")
             return 0, 0, 0, 0, ""
-
+            
         # Read the CSV to get final values
         try:
             with open(csv_output, newline='', encoding='utf-8') as f:
@@ -1179,7 +1342,7 @@ def detect_crop_values(source_path: Path) -> tuple[int, int, int, int]:
                 rows = list(reader)
                 if not rows:
                     return 0, 0, 0, 0, ""
-
+                
                 row = rows[0]
                 orig_w = int(row.get('width', '0'))
                 orig_h = int(row['height'])
@@ -1187,20 +1350,20 @@ def detect_crop_values(source_path: Path) -> tuple[int, int, int, int]:
                 c_h = int(row['crop_h'])
                 c_x = int(row.get('crop_x', '0'))
                 c_y = int(row['crop_y'])
-
+                
                 crop_top = c_y
                 crop_bottom = orig_h - (c_y + c_h)
                 crop_left = c_x
                 crop_right = orig_w - (c_x + c_w) if orig_w else 0
-
+                
                 # Ensure mod2
                 if crop_top % 2 != 0: crop_top -= 1
                 if crop_bottom % 2 != 0: crop_bottom -= 1
                 if crop_left % 2 != 0: crop_left -= 1
                 if crop_right % 2 != 0: crop_right -= 1
-
+                
                 return crop_top, crop_bottom, crop_left, crop_right, row.get('crop', '')
-
+                
         except Exception as e:
             console.print(f"[red]Failed to parse crop CSV: {e}[/red]")
             return 0, 0, 0, 0, ""
@@ -1208,9 +1371,9 @@ def detect_crop_values(source_path: Path) -> tuple[int, int, int, int]:
     # Attempt 1: Standard
     if not run_crop_process(aggressive_mode=False):
         return 0, 0, 0, 0
-
+        
     t, b, l, r, crop_str = parse_csv_result()
-
+    
     # Attempt 2: Aggressive if Standard failed (0 on all sides)
     if t == 0 and b == 0 and l == 0 and r == 0:
         console.print("[yellow]No crop found. Retrying with --aggressive mode...[/yellow]")
@@ -1267,6 +1430,7 @@ else:
 filter_state_marker = (
     f"# Filter state: dehalo={_dehalo_state}, fine_dehalo={_fine_dehalo_state}, "
     f"denoise={do_denoise_bool}, deband={do_deband_bool}"
+    + (", forcelast=True" if do_denoise_forcelast_bool else "")
 )
 
 # video-input\template.vpy short-circuits all of this: the user's script is the
@@ -1386,7 +1550,7 @@ else:
             rebuild_vpy = True
 
 if rebuild_vpy:
-
+    
     crop_top, crop_bottom, crop_left, crop_right = 0, 0, 0, 0
     if crop_mode == "auto":
         crop_top, crop_bottom, crop_left, crop_right = detect_crop_values(src_file)
@@ -1397,11 +1561,17 @@ if rebuild_vpy:
         crop_right = _read_crop_int(s_crop_right, "right")
     report_crop_status(crop_mode, crop_top, crop_bottom, crop_left, crop_right)
     report_filter_status()
-
+    
     # settings.txt denoise/deband hooks. These are raw VapourSynth lines supplied by
     # the user, injected verbatim only when the matching switch is on.
     denoise_line = s_denoise_setting if do_denoise_bool and s_denoise_setting else ""
     deband_line = s_deband_setting if do_deband_bool and s_deband_setting else ""
+    # With a dehalo on, denoise runs first so the dehalo is not sharpening grain
+    # back up; otherwise, or with forcelast=True, it runs after deband.
+    if (do_dehalo_bool or do_fine_dehalo_bool) and not do_denoise_forcelast_bool:
+        denoise_early, denoise_late = denoise_line, ""
+    else:
+        denoise_early, denoise_late = "", denoise_line
 
     # Template
     vpy_source_template = """
@@ -1440,11 +1610,12 @@ src = initialize_clip(src)
 
 {tonemap_block}
 
-# DENOISE (settings.txt [denoise]). Runs first: the dehalos below work off the
-# denoised clip, so they are not sharpening grain back up.
-{denoise_line}
+# DENOISE, early slot (settings.txt [denoise]). Filled only when a dehalo is on
+# and forcelast is not True: denoising first keeps the dehalo from sharpening
+# the grain.
+{denoise_early}
 
-# DEHALO (settings.txt [dehalo]; always runs after denoise)
+# DEHALO (settings.txt [dehalo]; runs after an early denoise, before deband)
 do_dehalo = {dehalo}
 if do_dehalo:
     from vsdehalo import edge_cleaner
@@ -1469,7 +1640,7 @@ if do_dehalo:
         edgemask=dehalo_edgemask,
     )
 
-# FINE_DEHALO (settings.txt [fine_dehalo]; the alternative to [dehalo], also after denoise)
+# FINE_DEHALO (settings.txt [fine_dehalo]; the alternative to [dehalo], also after an early denoise, before deband)
 do_fine_dehalo = {fine_dehalo}
 if do_fine_dehalo:
     from vsdehalo import fine_dehalo as _fine_dehalo
@@ -1517,9 +1688,13 @@ if do_fine_dehalo:
         contra={fd_contra},
     )
 
-# DEBAND (settings.txt [deband]). Last of the four, so it grades the picture
-# the encoder is actually handed.
+# DEBAND (settings.txt [deband]). Runs before a late denoise, so the debander
+# works on the original gradients rather than ones the denoiser has smoothed.
 {deband_line}
+
+# DENOISE, late slot (settings.txt [denoise]). Used when no dehalo is on, or
+# when forcelast=True.
+{denoise_late}
 
 # 1. CROP
 if {ct} > 0 or {cb} > 0 or {cl} > 0 or {cr} > 0:
@@ -1547,7 +1722,7 @@ if should_downscale:
     # Parse Target Resolution
     target_w = 0
     target_h = 0
-
+    
     if "x" in target_res_str.lower():
         try:
             w_str, h_str = target_res_str.lower().split("x")
@@ -1560,19 +1735,19 @@ if should_downscale:
             target_w = int(target_res_str)
         except:
             pass
-
+            
     # Calculate Height
     if target_w > 0:
         if target_h == 0:
             target_h = int(target_w * src.height / src.width)
             if target_h % 2 != 0:
                 target_h -= 1
-
+        
         if target_w % 2 != 0:
             target_w -= 1
-
+            
         if target_w < src.width or target_h < src.height:
-             src = core.placebo.Resample(src, target_w, target_h, filter=pl_filter)
+             src = core.vszip.Resample(src, target_w, target_h, filter=pl_filter)
 
 # Finalize (Sets 10-bit output)
 final = finalize_clip(src)
@@ -1611,7 +1786,8 @@ final.set_output(0)
             fd_ss=fine_dehalo_ss,
             fd_contra=fine_dehalo_contra,
             fd_edgemask=fine_dehalo_edgemask,
-            denoise_line=denoise_line,
+            denoise_early=denoise_early,
+            denoise_late=denoise_late,
             deband_line=deband_line,
             filter_state=filter_state_marker
         ))
@@ -1680,7 +1856,7 @@ def get_file_info(vfile: Path, mode: str) -> tuple[list[int], bool, int, int, in
             return [int(line.strip()) for line in lines[1:-3]], lines[0].strip() == "True", int(lines[-5].strip()) , int(lines[-4].strip()) , int(lines[-3].strip()), int(lines[-2].strip()), int(lines[-1].strip())
         except (ValueError, IndexError) as e:
             console.print(f"[yellow]Ignoring corrupt scene cache {kf_file.name} ({e}); recalculating.[/yellow]")
-
+    
     # Setup VPY environment to get src info from Windows VPY
     if mode == "src":
         src = load_vpy_clip(vpy_file)
@@ -1703,7 +1879,7 @@ def get_file_info(vfile: Path, mode: str) -> tuple[list[int], bool, int, int, in
     ffpsden = src.fps.denominator
 
     iframe_list = []
-
+    
     # If external scenes are provided, use them instead of scanning
     if mode == "src" and external_scenes_file is not None:
         if verbose: console.print(f"[green]Using external scenes: {external_scenes_file.name}[/green]")
@@ -1719,7 +1895,7 @@ def get_file_info(vfile: Path, mode: str) -> tuple[list[int], bool, int, int, in
                 # Fallback logic handled below by checking if iframe_list is empty
         except Exception as e:
             console.print(f"[red]Error reading external scenes: {e}. Falling back to detection.[/red]")
-
+    
     if mode == "src" and not iframe_list:
         with Progress(
                 SpinnerColumn(),
@@ -1747,15 +1923,15 @@ def get_file_info(vfile: Path, mode: str) -> tuple[list[int], bool, int, int, in
 
             clip_async_render(
                 analysis_clip,
-                outfile=None,
+                outfile=None, 
                 progress=progress_func,
                 callback=get_props
             )
             progress.update(task, description="[cyan]Scenes Analyzed         ", completed=nframe)
-
+    
     with open(kf_file, "a") as file:
         file.write("\n".join(map(str, iframe_list)))
-
+    
     with open(kf_file, "a") as file:
         file.write(f"\n{nframe}\n{fwidth}\n{fheight}\n{ffpsnum}\n{ffpsden}")
 
@@ -1766,12 +1942,12 @@ def fast_pass() -> None:
     Fast pass using Av1an to generate an MKV file.
     """
     encoder_params = f'--preset {fast_speed} '
-
+    
     # Check if CRF is manually specified in fast_params
     needs_crf = True
     if fast_params and "--crf" in fast_params:
         needs_crf = False
-
+    
     if needs_crf:
         # Load VPY to check for HR content (High Resolution)
         try:
@@ -1781,7 +1957,7 @@ def fast_pass() -> None:
         except Exception as e:
             if verbose: console.print(f"[yellow]Warning: Could not determine resolution from VPY, defaulting hr=False. Error: {e}[/yellow]")
             hr = False
-
+            
         # Match CRF based on user quality setting
         match quality:
             case "low": crf = 40 if hr else 35
@@ -1789,21 +1965,21 @@ def fast_pass() -> None:
             case "high": crf = 30 if hr else 25
             case "breeze": crf = 18 if hr else 18
             case _: crf = float(quality)
-
+        
         encoder_params += f" --crf {crf} "
-
+    
     if fast_params:
         encoder_params += f'{fast_params}'
-
+        
     if workers_specified:
         encoder_params += " --lp 4"
-
+    
     if verbose:
         console.print(f'Fast params: "{encoder_params}"')
 
     # Av1an command
     av1an_cmd = [
-        str(av1an_exe),
+        sys.executable, str(av1an_legacy),
         '-i', vpy_file.name,  # Just the filename
         '-e', 'svt-av1',
         '-m', 'bestsource',
@@ -1811,7 +1987,12 @@ def fast_pass() -> None:
         '-c', 'mkvmerge',
         '--resume',
         '--no-defaults',
-        '-w', str(fast_pass_workers) # Use calculated workers (2 or user-defined)
+        '-w', str(fast_pass_workers), # Use calculated workers (2 or user-defined)
+        # Its own av1an job folder. Without --temp both passes hash the same .vpy
+        # to the same folder, and the final pass's --resume then picks up the
+        # finished fast-pass job and outputs the fast pass instead of encoding.
+        # No leading dot, so AfterZone still prefers the final pass's .<hash> folder.
+        '--temp', 'fastpass-av1an',
     ]
 
     if external_scenes_file:
@@ -1821,7 +2002,7 @@ def fast_pass() -> None:
         '-v', encoder_params,
         '-o', fast_output_file.name # Just the filename
     ])
-
+    
     if verbose:
         print("-" * 50)
         print(f"Running Fast Pass in: {obscure_user_path(str(tmp_dir))}")
@@ -1831,7 +2012,9 @@ def fast_pass() -> None:
     try:
         if verbose:
             # Run in tmp_dir so it picks up files from current dir
-            subprocess.run(av1an_cmd, check=True, cwd=tmp_dir)
+            # Full-screen av1an TUI (av1an_legacy.py clears the screen first).
+            tui_env = dict(os.environ, AUTOBOOST_AV1AN_PROGRESS="full")
+            subprocess.run(av1an_cmd, check=True, cwd=tmp_dir, env=tui_env)
         else:
             returncode = run_av1an_with_simple_progress(
                 av1an_cmd, tmp_dir, "Fast pass", FAST_PASS_EXPLANATION)
@@ -1854,7 +2037,7 @@ def final_pass() -> None:
     final_output_file.parent.mkdir(parents=True, exist_ok=True)
 
     av1an_cmd = [
-        str(av1an_exe),
+        sys.executable, str(av1an_legacy),
         '-i', vpy_file.name, # Just the filename
         '-y',
         '--workers', str(final_pass_workers),
@@ -1889,7 +2072,9 @@ def final_pass() -> None:
     try:
         if verbose:
             # Run in tmp_dir so it picks up files from current dir
-            subprocess.run(av1an_cmd, check=True, cwd=tmp_dir)
+            # Full-screen av1an TUI (av1an_legacy.py clears the screen first).
+            tui_env = dict(os.environ, AUTOBOOST_AV1AN_PROGRESS="full")
+            subprocess.run(av1an_cmd, check=True, cwd=tmp_dir, env=tui_env)
         else:
             returncode = run_av1an_with_simple_progress(
                 av1an_cmd, tmp_dir, "Final pass", FINAL_PASS_EXPLANATION)
@@ -1905,11 +2090,13 @@ def final_pass() -> None:
 #   nvidia -> NVIDIA only     amd -> AMD only     vulkan -> NVIDIA/AMD/Intel
 GPU_VARIANTS = ("nvidia", "amd", "vulkan")
 
-VSHIP_DLLS = {
-    "nvidia": "libvship_NVIDIA.dll",
-    "amd": "libvship_AMD.dll",
-    "vulkan": "libvship_VULKAN.dll",
-}
+if str(tools_dir) not in sys.path:
+    sys.path.insert(0, str(tools_dir))
+# Vulkan is turbo-vship (tools\vs-hip\turbo-vship v5.1.2-turbo.1): its DLL is
+# plain libvship.dll and installing it copies the whole folder.
+from vship_backends import install_vship, vship_dll_name, vship_dll_source
+
+VSHIP_DLLS = {variant: vship_dll_name(variant) for variant in GPU_VARIANTS}
 
 
 def _split_tool_variant(value: str) -> tuple[str, str | None]:
@@ -2033,9 +2220,12 @@ def _activate_vship_plugin(variant: str) -> str | None:
     deleting/re-copying the same DLL raises WinError 32. Treat an already-loaded vship
     plugin as success instead of trying to overwrite a locked file.
     """
-    dll_name = VSHIP_DLLS.get((variant or "").lower(), VSHIP_DLLS["nvidia"])
+    variant = (variant or "").lower()
+    if variant not in VSHIP_DLLS:
+        variant = "nvidia"
+    dll_name = VSHIP_DLLS[variant]
     base_dir = tools_dir.parent
-    src = tools_dir / "vs-hip" / dll_name
+    src = vship_dll_source(variant)
     # R79 autoloads VapourSynth\Lib\site-packages\vapoursynth\plugins, which is
     # also where ssimu2-workercount.py installs the winning libvship build. The old
     # VapourSynth\vs-plugins folder no longer ships, so a DLL dropped there is never
@@ -2071,7 +2261,9 @@ def _activate_vship_plugin(variant: str) -> str | None:
 
         if needs_copy:
             try:
-                shutil.copy2(src, dst)
+                # Vulkan (turbo-vship) copies every file of its folder,
+                # ffms2.dll included; locked files are renamed aside first.
+                install_vship(variant, dst_dir)
             except PermissionError as e:
                 if dst.exists():
                     if verbose:
@@ -2172,7 +2364,7 @@ def calculate_metric() -> None:
     # 'final' (10-bit) is preferred over 'src', which prevents
     # "XPSNR only supports 8 or 10 bit clips" when src is 16-bit.
     source_clip = load_vpy_clip(vpy_file)
-
+    
     # Read Fast Pass MKV
     try:
         if not fast_output_file.exists():
@@ -2192,7 +2384,7 @@ def calculate_metric() -> None:
     cut_encoded_clip = encoded_clip[::skip]
 
     global ssimu2
-
+    
     # ----------------------------------------------------
     # 1. ATTEMPT XPSNR (Default if ssimu2 is empty)
     # ----------------------------------------------------
@@ -2203,12 +2395,12 @@ def calculate_metric() -> None:
             if not hasattr(core, 'vszip'):
                  console.print("[red]vs-zip plugin not found! Required for XPSNR.[/red]")
                  raise SystemExit(1)
-
+            
             result = core.vszip.XPSNR(cut_source_clip, cut_encoded_clip, temporal=False, verbose=False)
-
+            
             # XPSNR requires storing Y, U, V separately
             score_list = [[None] * cut_source_clip.num_frames for _ in range(3)]
-
+            
             def get_xpsnrprops(n: int, f: vs.VideoFrame) -> None:
                 for i, plane in enumerate(["Y", "U", "V"]):
                     val = f.props.get(f"XPSNR_{plane}")
@@ -2223,9 +2415,9 @@ def calculate_metric() -> None:
                                          XPSNR_EXPLANATION) as (p, task):
                 def update_p(n, t):
                      p.update(task, advance=skip)
-
+                
                 clip_async_render(result, progress=update_p, callback=get_xpsnrprops)
-
+                
             # Write Log
             with open(xpsnr_log_file, "w") as file:
                 skip_offset = 0
@@ -2233,7 +2425,7 @@ def calculate_metric() -> None:
                     val_y = score_list[0][index]
                     val_u = score_list[1][index]
                     val_v = score_list[2][index]
-
+                    
                     if val_y is None: val_y = 0.0
                     if val_u is None: val_u = 0.0
                     if val_v is None: val_v = 0.0
@@ -2374,28 +2566,28 @@ def calculate_metric() -> None:
 
     # FALLBACK CPU (VS-ZIP)
     if verbose: console.print(f"[yellow]Calculating SSIMULACRA2 (VS-ZIP | {ssimu2_cpu_workers} workers)...[/yellow]")
-
+    
     core.num_threads = ssimu2_cpu_workers
-
+    
     try:
         if not hasattr(core, 'vszip') or not hasattr(core.vszip, "SSIMULACRA2"):
             console.print("[red]Error: vs-zip plugin not found or does not support SSIMULACRA2. Cannot fallback.[/red]")
             raise SystemExit(1)
-
+        
         fallback_ref = cut_source_clip.resize.Bicubic(format=vs.RGB24, matrix_in_s="709")
         fallback_dist = cut_encoded_clip.resize.Bicubic(format=vs.RGB24, matrix_in_s="709")
-
+        
         result = core.vszip.SSIMULACRA2(fallback_ref, fallback_dist)
-
+        
         score_list = [None] * cut_source_clip.num_frames
-
+        
         def get_ssimprops(n, f):
             val = f.props.get("_SSIMULACRA2")
             if val is None:
                 val = f.props.get("SSIMULACRA2")
             if val is None:
                 val = f.props.get("float_ssimulacra2")
-
+                
             if val is None:
                 if n == 0: console.print("[red]Warning: _SSIMULACRA2 property missing in fallback frame 0[/red]")
                 score_list[n] = 0.0
@@ -2407,9 +2599,9 @@ def calculate_metric() -> None:
                                      SSIMU2_EXPLANATION) as (p, task):
             def update_p(n, t):
                  p.update(task, advance=skip)
-
+            
             clip_async_render(result, progress=update_p, callback=get_ssimprops)
-
+            
     except Exception as e:
         console.print(f"Fallback failed: {e}")
         raise SystemExit(1)
@@ -2517,7 +2709,7 @@ def find_zones_file(video_path: Path) -> Path | None:
 
 def parse_param_string_to_dict(param_list: list[str]) -> dict:
     """
-    Converts a list of params ['--crf', '20', '--enable-cdef', '1']
+    Converts a list of params ['--crf', '20', '--enable-cdef', '1'] 
     into a dict {'--crf': '20', '--enable-cdef': '1'}.
     Handles boolean flags (no value) if necessary, though SVT usually has values.
     """
@@ -2571,13 +2763,13 @@ def merge_params(base_params: list[str], zone_params_str: str) -> list[str]:
 
 def calculate_zones_json(ranges: list[float], hr: bool, nframe: int, override_zones: Path | None = None) -> None:
     metric_scores = []
-
+    
     # If using XPSNR (Default behavior if ssimu2 string is empty)
     if ssimu2 == "":
         if not xpsnr_log_file.exists():
             console.print("[red]XPSNR log file missing! Did stage 2 finish?[/red]")
             raise SystemExit(1)
-
+            
         with open(xpsnr_log_file, "r") as file:
             for line in file:
                 # Format: "frame: y u v"
@@ -2593,12 +2785,12 @@ def calculate_zones_json(ranges: list[float], hr: bool, nframe: int, override_zo
                         mse_v = (maxval**2) / (10 ** (score_v / 10))
                     except OverflowError:
                         mse_y, mse_u, mse_v = 0.0001, 0.0001, 0.0001 # approx 0
-
+                        
                     # 4:1:1 weighted average (Y is dominant)
                     w_mse = ((4.0 * mse_y) + mse_u + mse_v) / 6.0
-
+                    
                     if w_mse <= 0: w_mse = 0.000001
-
+                    
                     # Convert back to Logarithmic Score (Similar to PSNR but weighted)
                     score_weighted = 10.0 * log10((maxval**2) / w_mse)
                     metric_scores.append(score_weighted)
@@ -2618,7 +2810,7 @@ def calculate_zones_json(ranges: list[float], hr: bool, nframe: int, override_zo
             metric_frames = nframe - ranges[index]
         else:
             metric_frames = ranges[index+1] - ranges[index]
-
+        
         for scene_index in range(metric_frames):
             try:
                 metric_score = metric_scores[ranges[index]+scene_index]
@@ -2626,7 +2818,7 @@ def calculate_zones_json(ranges: list[float], hr: bool, nframe: int, override_zo
                 metric_total_scores.append(metric_score)
             except IndexError:
                 pass
-
+        
         if metric_chunk_scores:
             (metric_average, metric_percentile_15, _) = metrics_aggregation(metric_chunk_scores)
             metric_percentile_15_total.append(metric_percentile_15)
@@ -2644,11 +2836,11 @@ def calculate_zones_json(ranges: list[float], hr: bool, nframe: int, override_zo
 
     # 1. Generate Base Auto-Boost Scenes
     base_scenes = []
-
+    
     for index in range(len(ranges)):
         multiplier = 40 if aggressive else 20
         if metric_average == 0: metric_average = 1
-
+        
         adjustment = ceil((1.0 - (metric_percentile_15_total[index] / metric_average)) * multiplier * 4) / 4
         new_crf = crf - adjustment
 
@@ -2689,7 +2881,7 @@ def calculate_zones_json(ranges: list[float], hr: bool, nframe: int, override_zo
         else:
             console.print(f"[green]Zones file found: {zones_file.name}[/green]")
             console.print("[yellow]Applying zones overrides...[/yellow]")
-
+            
             # Read zones
             zones = []
             with open(zones_file, 'r') as f:
@@ -2700,7 +2892,7 @@ def calculate_zones_json(ranges: list[float], hr: bool, nframe: int, override_zo
                     try:
                         z_start = int(parts[0])
                         z_end_raw = int(parts[1])
-
+                        
                         # Handle -1 as final frame
                         if z_end_raw == -1:
                             z_end = nframe - 1
@@ -2712,22 +2904,22 @@ def calculate_zones_json(ranges: list[float], hr: bool, nframe: int, override_zo
                         zones.append((z_start, z_end, z_params))
                     except ValueError:
                         console.print(f"[red]Invalid zone line: {line.strip()}[/red]")
-
+            
             # Apply zones iteratively (Cookie Cutter)
             for z_start, z_end, z_params_str in zones:
                 new_list = []
-
+                
                 # z_end in zones.txt is typically inclusive in user intent
                 # e.g., "0 270" includes frame 270.
                 # Av1an internal scene logic is usually [Start, End) (exclusive end)
                 # So the scene logic split point should be z_end + 1
-
+                
                 z_end_exclusive = z_end + 1
-
+                
                 for scene in final_scenes:
                     s_start = scene["start_frame"]
                     s_end = scene["end_frame"]
-
+                    
                     # Check for overlap
                     # Overlap if: start1 < end2 AND start2 < end1
                     if s_start < z_end_exclusive and z_start < s_end:
@@ -2735,7 +2927,7 @@ def calculate_zones_json(ranges: list[float], hr: bool, nframe: int, override_zo
                         # 1. Pre-zone (Original)
                         # 2. Zone (Modified)
                         # 3. Post-zone (Original)
-
+                        
                         # 1. Pre-zone
                         if s_start < z_start:
                             new_list.append({
@@ -2744,13 +2936,13 @@ def calculate_zones_json(ranges: list[float], hr: bool, nframe: int, override_zo
                                 "photon_noise": scene["photon_noise"],
                                 "video_params": scene["video_params"]
                             })
-
+                        
                         # 2. Zone Intersection
                         # Intersection start: max(s_start, z_start)
                         # Intersection end: min(s_end, z_end_exclusive)
                         int_start = max(s_start, z_start)
                         int_end = min(s_end, z_end_exclusive)
-
+                        
                         # Merge params. --photon-noise remains in video_params.
                         merged_params = merge_params(scene["video_params"], z_params_str)
 
@@ -2769,11 +2961,11 @@ def calculate_zones_json(ranges: list[float], hr: bool, nframe: int, override_zo
                                 "photon_noise": scene["photon_noise"],
                                 "video_params": scene["video_params"]
                             })
-
+                            
                     else:
                         # No overlap, keep original
                         new_list.append(scene)
-
+                
                 final_scenes = new_list
                 # Sort by start frame to be safe
                 final_scenes.sort(key=lambda x: x["start_frame"])
@@ -2798,10 +2990,10 @@ def calculate_zones_json(ranges: list[float], hr: bool, nframe: int, override_zo
         })
 
     output_json = {"frames": nframe, "scenes": scenes_data_output}
-
+    
     with open(scenes_file, "w") as f:
         json.dump(output_json, f, indent=2)
-
+    
     if verbose: console.print(f"[cyan]Generated Av1an scenes file: {obscure_user_path(str(scenes_file))}[/cyan]")
 
 
@@ -2831,6 +3023,15 @@ console.print("[bold]Auto-Boost-Av1an start!\n")
 setup_svt_av1_fork(tools_dir, args.fork, arch=args.arch, avx512=args.avx512, verbose=verbose)
 # -------------------------------
 
+def post_metric_cooldown() -> None:
+    """Pause after the SSIMU2 pass when scaling/tonemap/deband filtering is active."""
+    if ssimu2 == "":
+        return
+    if not (do_downscale_bool or tonemap_bool or do_deband_bool):
+        return
+    console.print("[cyan]Filtering active (scaling/tonemap/deband): cooling down for 10 seconds...[/cyan]")
+    time.sleep(10)
+
 if no_boosting:
     stage = 4
 
@@ -2841,7 +3042,9 @@ match stage:
             with open(stage_file, "w") as file: file.write("2")
             if verbose: print('Stage 1 complete! Now calculating metric scores')
         if stage_resume < 3:
-            try: calculate_metric()
+            try:
+                calculate_metric()
+                post_metric_cooldown()
             except KeyboardInterrupt: raise SystemExit(1)
             with open(stage_file, "w") as file: file.write("3")
             if verbose: print('Stage 2 complete!')
@@ -2869,7 +3072,9 @@ match stage:
         with open(stage_file, "w") as file: file.write("2")
         if verbose: print('Stage 1 complete! Now calculating metric scores')
     case 2:
-        try: calculate_metric()
+        try:
+            calculate_metric()
+            post_metric_cooldown()
         except KeyboardInterrupt: raise SystemExit(1)
         with open(stage_file, "w") as file: file.write("3")
         if verbose: print('Stage 2 complete!')
@@ -2878,7 +3083,7 @@ match stage:
             ranges, hr, nframe, _, _, _, _ = get_file_info(src_file, "src")
             calculate_zones_json(ranges, hr, nframe, zones_override_path)
         except KeyboardInterrupt: raise SystemExit(1)
-
+        
         if zones_override_path:
              print(f"Manual zones file applied: {zones_override_path.name}")
         else:

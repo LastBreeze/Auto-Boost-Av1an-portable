@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import time
 
+import scene_method
 import source_filter
 
 try:
@@ -27,10 +28,10 @@ BLUE = "\033[94m"
 RED = "\033[91m"
 RESET = "\033[0m"
 
-# Condor is a fork of av1an and lives beside av1an.exe in tools\av1an, so it
-# already has ffmpeg, mkvmerge, SvtAv1EncApp and the ffms2/avcodec DLLs next to
-# it. Everything else this dispatcher needs is shared with av1an-dispatch.py.
-CONDOR_EXE_NAME = "condor.exe"
+# Quality Target encodes. av1an 1.0 is the rewrite of av1an that began as Condor,
+# which is where this file's name and the condor.json it works with come from.
+# Everything else this dispatcher needs is shared with av1an-dispatch.py.
+AV1AN_EXE_NAME = "av1an.exe"
 AV1AN_DIR_NAME = "av1an"
 
 # Metrics that Condor measures through the vship VapourSynth plugin
@@ -38,11 +39,12 @@ AV1AN_DIR_NAME = "av1an"
 # autoloads from VapourSynth\vs-plugins, so it needs no activation.
 VSHIP_METRICS = ("ssimulacra2", "butteraugli", "butteraugli-3", "cvvdp")
 
-VSHIP_DLLS = {
-    "nvidia": "libvship_NVIDIA.dll",
-    "amd": "libvship_AMD.dll",
-    "vulkan": "libvship_VULKAN.dll",
-}
+# Installed file name per GPU build. Vulkan is turbo-vship
+# (tools\vs-hip\turbo-vship v5.1.2-turbo.1), whose DLL is plain libvship.dll and
+# which is always installed as its whole folder (see vship_backends.py).
+from vship_backends import GPU_VARIANTS, install_vship, vship_dll_name, vship_dll_source
+
+VSHIP_DLLS = {variant: vship_dll_name(variant) for variant in GPU_VARIANTS}
 
 # Written by tools\ssimu2-workercount.py, the benchmark the generated .bat runs
 # on its first use (and the same one bat-builder.py's .bat files run). It
@@ -94,17 +96,96 @@ def format_elapsed_hhmmss(seconds):
 
 def print_condor_timing_report(report):
     print("\n" + "-" * 80)
-    print(f"Condor time report for: {report['filename']}")
+    print(f"Av1an time report for: {report['filename']}")
     print("Time format legend: hh:mm:ss = hours:minutes:seconds")
     print(f"Scene detection time: {format_elapsed_hhmmss(report['scene_detection'])}")
-    print(f"Condor encoding time: {format_elapsed_hhmmss(report['condor_encoding'])}")
+    print(f"Av1an encoding time: {format_elapsed_hhmmss(report['condor_encoding'])}")
     print("-" * 80)
+
+
+# --- CRF report --------------------------------------------------------------
+
+CRF_GRAPH_ROWS = 14
+CRF_GRAPH_WIDTH = 30
+
+
+def read_scene_crfs(config_path):
+    """[(frames, crf), ...] and the (low, high) CRF limits of a finished encode."""
+    with open(config_path, "r", encoding="utf-8") as f:
+        condor = json.load(f)["condor"]
+    scenes = []
+    for scene in condor.get("scenes") or []:
+        for encoder in (scene.get("encoder") or {}).values():
+            crf = ((encoder.get("options") or {}).get("crf") or {}).get("Number")
+            if crf:
+                scenes.append((scene["end_frame"] - scene["start_frame"], float(crf["value"])))
+    target_quality = (condor.get("sequence_config") or {}).get("target_quality") or {}
+    limits = target_quality.get("quantizer_range")
+    if not limits and scenes:
+        limits = (min(crf for _, crf in scenes), max(crf for _, crf in scenes))
+    return scenes, limits
+
+
+def crf_graph_lines(filename, metric, target, scenes, limits, full="\u2588", half="\u258c"):
+    """The bar graph of how many scenes landed in each CRF range."""
+    low, high = float(limits[0]), float(limits[1])
+    rows = CRF_GRAPH_ROWS if high > low else 1
+    step = (high - low) / rows
+    counts = [0] * rows
+    for _, crf in scenes:
+        # A CRF on a boundary counts in the higher row; the top limit has no
+        # higher row, so it stays in the last one.
+        row = int((crf - low) / step + 1e-9) if step else 0
+        counts[min(max(row, 0), rows - 1)] += 1
+
+    decimals = 1 if step >= 1 or not step else 2
+    labels = [f"{low + step * row:.{decimals}f}-{low + step * (row + 1):.{decimals}f}"
+              for row in range(rows)]
+    label_width = max(len(label) for label in labels)
+    tallest = max(counts)
+
+    lines = [f"CRF report: {filename}",
+             f"Target: {metric} {target}    CRF limits: {low:g}-{high:g}    Scenes: {len(scenes)}",
+             "",
+             f" {'CRF':^{label_width}}   Scenes"]
+    for label, count in zip(labels, counts):
+        halves = max(1, round(count / tallest * CRF_GRAPH_WIDTH * 2)) if count else 0
+        bar = full * (halves // 2) + half * (halves % 2)
+        row = f" {label:>{label_width}}   {count:>6}   {bar:<{CRF_GRAPH_WIDTH}}"
+        share = f"{count / len(scenes):.0%}"
+        share = "<1%" if share == "0%" else share
+        lines.append(f"{row}  {share:>4}" if count else row.rstrip())
+
+    frames = sum(length for length, _ in scenes)
+    average = sum(length * crf for length, crf in scenes) / frames
+    crfs = [crf for _, crf in scenes]
+    lines += ["", f"Lowest {min(crfs):g}   Highest {max(crfs):g}   Average {average:.2f}"]
+    return lines
+
+
+def print_crf_graph(filename, config_path, metric, target):
+    """Show the CRFs Target Quality picked. Never fails a finished encode."""
+    try:
+        scenes, limits = read_scene_crfs(config_path)
+        if not scenes:
+            return
+        blocks = ("\u2588", "\u258c")
+        try:
+            "".join(blocks).encode(sys.stdout.encoding or "ascii")
+        except (UnicodeEncodeError, LookupError):
+            blocks = ("#", "#")
+        lines = crf_graph_lines(filename, metric, target, scenes, limits, *blocks)
+        print("\n" + "-" * 80)
+        print("\n".join(lines))
+        print("-" * 80)
+    except Exception as e:
+        print(f"[Dispatch] Could not show the CRF report: {e}")
 
 
 # --- Portable environment ----------------------------------------------------
 
 def ensure_vsscript_path(root_dir):
-    """Point Condor at the package's VSScript.dll.
+    """Point Av1an at the package's VSScript.dll.
 
     Condor opens VapourSynth through VSScript rather than vspipe, and the Rust
     loader finds the DLL through the VSSCRIPT_PATH environment variable. Without
@@ -122,16 +203,16 @@ def ensure_vsscript_path(root_dir):
         return candidate
 
     print(f"{RED}[Dispatch] WARNING: VapourSynth\\VSScript.dll was not found.{RESET}")
-    print(f"{RED}[Dispatch] Condor needs it to decode and will fail without it.{RESET}")
+    print(f"{RED}[Dispatch] Av1an needs it to decode and will fail without it.{RESET}")
     return ""
 
 
-def resolve_condor_exe(tools_dir):
-    condor_exe = os.path.join(tools_dir, AV1AN_DIR_NAME, CONDOR_EXE_NAME)
-    if os.path.exists(condor_exe):
-        return condor_exe
+def resolve_av1an_exe(tools_dir):
+    av1an_exe = os.path.join(tools_dir, AV1AN_DIR_NAME, AV1AN_EXE_NAME)
+    if os.path.exists(av1an_exe):
+        return av1an_exe
 
-    print(f"{RED}[Dispatch] ERROR: Could not find {CONDOR_EXE_NAME} in tools\\{AV1AN_DIR_NAME}.{RESET}")
+    print(f"{RED}[Dispatch] ERROR: Could not find {AV1AN_EXE_NAME} in tools\\{AV1AN_DIR_NAME}.{RESET}")
     print(f"{RED}[Dispatch] Your install may be incomplete - try re-downloading the package.{RESET}")
     try:
         input("Press Enter to exit...")
@@ -263,20 +344,22 @@ def activate_vship_plugin(root_dir, tools_dir, gpu):
                 print(f"[Dispatch] Note: {other_name} is in use and was left in place.")
 
     dst = os.path.join(plugin_dir, dll_name)
-    src = os.path.join(tools_dir, "vs-hip", dll_name)
+    src = vship_dll_source(gpu_key)
+    src_rel = os.path.relpath(src, os.path.dirname(tools_dir))
 
     if os.path.exists(dst):
         print(f"[Dispatch] Metric plugin active: {dll_name} ({gpu_key})")
         return dst
 
     if not os.path.exists(src):
-        print(f"{RED}[Dispatch] WARNING: tools\\vs-hip\\{dll_name} was not found.{RESET}")
+        print(f"{RED}[Dispatch] WARNING: {src_rel} was not found.{RESET}")
         print(f"{RED}[Dispatch] GPU metrics will fail. Use --metric xpsnr, or re-download the package.{RESET}")
         return ""
 
     try:
-        shutil.copy2(src, dst)
-        print(f"[Dispatch] Activated metric plugin: {dll_name} ({gpu_key})")
+        # Vulkan (turbo-vship) copies every file of its folder, ffms2.dll included.
+        dst = str(install_vship(gpu_key, plugin_dir))
+        print(f"[Dispatch] Activated metric plugin: {src_rel} ({gpu_key})")
         return dst
     except Exception as e:
         print(f"{RED}[Dispatch] WARNING: Could not copy {dll_name} into the plugin folder: {e}{RESET}")
@@ -288,7 +371,7 @@ def activate_vship_plugin(root_dir, tools_dir, gpu):
 def read_scene_cuts(scenes_json_path):
     """Read an av1an-style scenes JSON into a list of (start_frame, end_frame).
 
-    This is what Progressive-Scene-Detection.py writes, and it is the same file
+    This is what the scene detection scripts write, and it is the same file
     av1an-dispatch.py hands to av1an with -s. Condor has no equivalent flag, so
     the cuts get written into its config instead (see inject_scenes).
     """
@@ -357,6 +440,17 @@ def inject_scenes(config_path, cuts):
                     "bytes": None,
                 },
                 "target_quality": {"passes": []},
+                "quality_check": {
+                    "quality": {
+                        "provenance": None,
+                        "backend": None,
+                        "quantizer": 0.0,
+                        "scores": [],
+                        "bitrate": 0.0,
+                        "started_on": 0,
+                        "completed_on": 0,
+                    },
+                },
             },
         })
 
@@ -371,22 +465,10 @@ def inject_scenes(config_path, cuts):
 def apply_target_profile(config_path, profile):
     """Write the Target Quality probe strategy into condor.json ourselves.
 
-    Condor's own --target-profile standard stores the probe length as
-    SubsetProbeLength::Percentage(25.0), but the code that turns that into
-    frame numbers multiplies it by the scene length directly
-    (percentage * frames), i.e. it wants a fraction. 25.0 therefore means
-    2500 percent: the middle subset starts thousands of frames before the
-    scene does, the subtraction underflows, and every probe ends up with an
-    empty frame list. Condor then encodes zero frames per scene, writes
-    0-byte .ivf probes and dies at "Failed to concatenate with mkvmerge:
-    exit code: 2" without any encoder error, because the encoder itself
-    exited fine.
-
-    So the profile is written into the config as a fraction and
-    --target-profile is never passed on the command line - passing it would
-    overwrite this with 25.0 again. fast and slow do not use Percentage and
-    are unaffected, but they are written here too so all three come from one
-    place.
+    The profile is written into the config rather than passed on the command
+    line, so a resumed encode gets corrected too: a config written for the old
+    condor.exe holds the standard profile's 25 percent as the fraction 0.25,
+    which av1an 1.0 reads as a quarter of one percent - a single frame.
     """
     profiles = {
         "fast": (
@@ -394,7 +476,7 @@ def apply_target_profile(config_path, profile):
             "Mean",
         ),
         "standard": (
-            {"Subset": {"position": "Middle", "length": {"Percentage": 0.25}}},
+            {"Subset": {"position": "Middle", "length": {"Percentage": 25.0}}},
             "RootMeanSquare",
         ),
         "slow": ("Whole", {"Percentile": 10.0}),
@@ -425,6 +507,86 @@ def apply_target_profile(config_path, profile):
         json.dump(config, f, indent=2)
 
     return key
+
+
+def probe_encoder_options(encoder, tq_speed):
+    """Build the probe option map: the encoder's own options, preset replaced.
+
+    Condor stores encoder parameters in the config as a parsed map rather than
+    as the string that was passed to --params, so the probe options are built
+    by copying that map and overwriting one entry. Everything the user put in
+    condor_params therefore reaches the probes exactly as Condor itself read
+    it, and only the preset number differs.
+    """
+    if not isinstance(encoder, dict) or len(encoder) != 1:
+        raise ValueError("condor.json has no single encoder block to copy the probe options from")
+
+    encoder_body = next(iter(encoder.values()))
+    options = encoder_body.get("options") if isinstance(encoder_body, dict) else None
+    if not isinstance(options, dict):
+        raise ValueError("the encoder block in condor.json carries no options map")
+
+    probe_options = copy.deepcopy(options)
+    preset = probe_options.get("preset")
+    # Keep whatever prefix/delimiter Condor wrote for this encoder; only the
+    # number changes. A config without a preset at all gets svt-av1's form.
+    if isinstance(preset, dict) and isinstance(preset.get("Number"), dict):
+        preset["Number"]["value"] = float(tq_speed)
+    else:
+        probe_options["preset"] = {
+            "Number": {"prefix": "--", "delimiter": " ", "value": float(tq_speed)}
+        }
+    return probe_options
+
+
+def apply_probe_speed(config_path, tq_speed, final_speed):
+    """Give the Target Quality probe encodes their own preset.
+
+    Condor probes with the final encoder parameters unless it is told
+    otherwise - av1an.txt on --tq-params: "If not specified, the encoder
+    parameters (--params) will be used" - so out of the box the quantizer
+    search runs at the same speed as the real encode, and a --preset 0 encode
+    probes at preset 0. --tq-params itself is not used because it replaces the
+    whole parameter set, not just the preset. The slot it fills is written here:
+    sequence_config.target_quality.probing.encoder_options, null by default.
+
+    TQ_SPEED equal to FINAL_SPEED puts that slot back to null rather than
+    writing an identical copy, so the untouched .bat takes Condor's own path.
+    Clearing it also matters on a resume: a config written while the two
+    differed must not keep probing at the old preset after the .bat is edited.
+
+    Returns "set", "cleared" or "unchanged".
+    """
+    with open(config_path, "r", encoding="utf-8") as f:
+        config = json.load(f)
+
+    condor = config.get("condor", {})
+    target_quality = condor.get("sequence_config", {}).get("target_quality")
+    if not isinstance(target_quality, dict):
+        # No Target Quality in this config: there is nothing to probe.
+        return "unchanged"
+
+    probing = target_quality.get("probing")
+    if not isinstance(probing, dict):
+        probing = {"strategy": "Whole", "statistic": "Mean"}
+        target_quality["probing"] = probing
+
+    if tq_speed == final_speed:
+        if probing.get("encoder_options") is None:
+            return "unchanged"
+        probing["encoder_options"] = None
+        result = "cleared"
+    else:
+        probe_options = probe_encoder_options(condor.get("encoder"), tq_speed)
+        if probing.get("encoder_options") == probe_options:
+            return "unchanged"
+        probing["encoder_options"] = probe_options
+        result = "set"
+
+    with open(config_path, "w", encoding="utf-8") as f:
+        json.dump(config, f, indent=2)
+
+    return result
 
 
 def purge_empty_scene_files(condor_temp_dir):
@@ -489,11 +651,15 @@ def config_scene_cuts(config_path):
     return cuts
 
 
-def report_target_quality(metric, target, min_q, max_q, profile):
+def report_target_quality(metric, target, min_q, max_q, profile, probe_speed, final_speed):
     print(f"target metric:  {metric}")
     print(f"target score:   {target}")
     print(f"quantizer range: {min_q}-{max_q}")
     print(f"target profile: {profile}")
+    if probe_speed == final_speed:
+        print(f"probe preset:   {probe_speed} (same as the final encode)")
+    else:
+        print(f"probe preset:   {probe_speed} (the final encode uses {final_speed})")
 
 
 # --- Argument parsing --------------------------------------------------------
@@ -518,6 +684,9 @@ def parse_args(args):
         "workers": "",
         "photon_noise": "",
         "final_speed": "4",
+        # Empty means "match final_speed": a .bat written before TQ_SPEED
+        # existed probes at the final preset, which is what Condor already did.
+        "tq_speed": "",
         "final_params": "",
         "verbose": False,
     }
@@ -596,6 +765,9 @@ def parse_args(args):
         elif arg == "--final-speed" and has_value(i):
             parsed["final_speed"] = args[i + 1]
             i += 2
+        elif arg in ("--tq-speed", "--probe-speed") and has_value(i):
+            parsed["tq_speed"] = args[i + 1]
+            i += 2
         elif arg in ("--final-params", "--params") and i + 1 < len(args):
             # Exempt from has_value: encoder params start with "--".
             parsed["final_params"] = args[i + 1]
@@ -622,7 +794,8 @@ def main():
     video_output_dir = os.path.join(root_dir, "video-output")
     temp_dir = os.path.join(root_dir, "temp")
 
-    scene_detect_script = os.path.join(tools_dir, "Progressive-Scene-Detection.py")
+    scene_detect_method = scene_method.read_method()  # settings.txt, Progressive-Scene-Detection=
+    scene_detect_script = scene_method.script_path(scene_detect_method)
     mediainfo_exe = os.path.join(tools_dir, "MediaInfo_CLI", "MediaInfo.exe")
     tag_script = os.path.join(tools_dir, "condor-tag.py")
     mux_script = os.path.join(tools_dir, "av1an-mux.py")
@@ -642,15 +815,26 @@ def main():
     target = (options["target"] or "").strip()
     if not target:
         print(f"{RED}[Dispatch] ERROR: No quality target was given (--target).{RESET}")
-        print(f"{RED}[Dispatch] Re-run condor-builder.bat to generate a valid .bat file.{RESET}")
+        print(f"{RED}[Dispatch] Re-run bat-builder.bat and pick Quality Target to generate a valid .bat file.{RESET}")
         sys.exit(1)
 
     metric = (options["metric"] or "ssimulacra2").strip().lower()
+
     target_profile = (options["target_profile"] or "standard").strip().lower()
     decoder = (options["decoder"] or "bestsource").strip().lower()
     concat = (options["concat"] or "mkvmerge").strip().lower()
     workers = (options["workers"] or "").strip()
     final_speed = (options["final_speed"] or "4").strip()
+    # An empty or nonsense TQ_SPEED means "probe at the final preset", which is
+    # what Condor does when nothing sets the probe parameters, so .bat files
+    # written before TQ_SPEED existed keep behaving exactly as they did.
+    tq_speed = (options["tq_speed"] or "").strip()
+    if tq_speed and not tq_speed.isdigit():
+        print(f"{RED}[Dispatch] TQ_SPEED '{tq_speed}' is not a preset number; "
+              f"probing at the final preset ({final_speed}).{RESET}")
+        tq_speed = ""
+    if not tq_speed:
+        tq_speed = final_speed
     min_quantizer = (options["min_quantizer"] or "").strip()
     max_quantizer = (options["max_quantizer"] or "").strip()
 
@@ -658,17 +842,19 @@ def main():
     # root, so SvtAv1EncApp can open the table whatever directory Condor spawns
     # its workers in.
     final_params = ad.resolve_fgs_table_path(options["final_params"], root_dir, tools_dir)
+    # Tritium's --mc-denoise, if added to the .bat by hand, must run without --lp.
+    (final_params,) = ad.strip_lp_for_mc_denoise(options["fork"], final_params)
 
     # Photon noise is Condor's own option, not an encoder parameter: Condor
-    # builds the grain table and applies it, so it goes on the condor.exe
-    # command line. tools\av1an\condor.txt states it must not be combined with
+    # builds the grain table and applies it, so it goes on the av1an.exe
+    # command line. tools\av1an\av1an.txt states it must not be combined with
     # the encoder's internal film grain synthesis, so --film-grain in the
     # parameters wins and photon noise is dropped. A --photon-noise left in an
     # older .bat's params is removed as well, so it cannot be applied twice.
     photon_noise = (options["photon_noise"] or "").strip()
     if photon_noise:
         if re.search(r"(?<!\S)--film-grain(?!-denoise)(?!\S)", final_params):
-            print(f"{RED}[Dispatch] --film-grain is in the encoder parameters, so Condor's{RESET}")
+            print(f"{RED}[Dispatch] --film-grain is in the encoder parameters, so Av1an's{RESET}")
             print(f"{RED}[Dispatch] photon noise (ISO {photon_noise}) will not be used. Blank out{RESET}")
             print(f"{RED}[Dispatch] PHOTON_NOISE in the .bat to silence this.{RESET}")
             photon_noise = ""
@@ -676,12 +862,12 @@ def main():
             stripped = re.sub(r"(?<!\S)--photon-noise(?:\s+\S+)?(?!\S)", "", final_params)
             if stripped != final_params:
                 print("[Dispatch] Removed --photon-noise from the encoder parameters; "
-                      f"Condor applies it instead (ISO {photon_noise}).")
+                      f"Av1an applies it instead (ISO {photon_noise}).")
                 final_params = " ".join(stripped.split())
 
     # --- Portable environment ---
     ensure_vsscript_path(root_dir)
-    condor_exe = resolve_condor_exe(tools_dir)
+    av1an_exe = resolve_av1an_exe(tools_dir)
     if metric in VSHIP_METRICS:
         activate_vship_plugin(root_dir, tools_dir,
                               resolve_gpu_backend(tools_dir, options["gpu"]))
@@ -756,12 +942,16 @@ def main():
                                   and source_filter.scenes_marker_matches(json_abspath, scenes_override))
             if scenes_are_current:
                 print("[Dispatch] Skipping scene detection (JSON exists).")
+                method_notice = scene_method.reuse_notice(json_abspath, scene_detect_method)
+                if method_notice:
+                    print(f"[Dispatch] {method_notice}")
             else:
                 if os.path.exists(json_abspath):
                     # Scene frame numbers only line up with the .vpy while both
                     # decode the source the same way.
                     print("[Dispatch] Source filter changed since these scenes were detected; re-running scene detection.")
-                print("[Dispatch] Running Scene Detection...")
+                if options["verbose"]:
+                    print("[Dispatch] Running Scene Detection...")
                 cmd_scene = [
                     sys.executable,
                     scene_detect_script,
@@ -772,13 +962,14 @@ def main():
                 try:
                     subprocess.check_call(cmd_scene, cwd=temp_dir, env=ad.scene_detection_env())
                     source_filter.write_scenes_marker(json_abspath, scenes_override)
+                    scene_method.write_marker(json_abspath, scene_detect_method)
                 except subprocess.CalledProcessError:
                     print("[Dispatch] Scene detection failed.")
                 scene_detection_elapsed = time.monotonic() - scene_detection_started_at
 
             if not os.path.exists(json_abspath):
                 print(f"{RED}[Dispatch] ERROR: No scenes file was produced for {filename}.{RESET}")
-                print(f"{RED}[Dispatch] Condor is run with --skip-scd and cannot fall back to its own detector.{RESET}")
+                print(f"{RED}[Dispatch] Av1an is run with --skip-scd and cannot fall back to its own detector.{RESET}")
                 continue
 
             cuts, detected_frames = read_scene_cuts(json_abspath)
@@ -790,6 +981,7 @@ def main():
             color_metadata = ad.detect_color_metadata(input_abspath_origin, mediainfo_exe)
             is_bt709 = bool(color_metadata and color_metadata["is_bt709"])
             is_bt601 = bool(color_metadata and color_metadata["is_bt601"])
+            is_undefined_color = bool(color_metadata and color_metadata["is_undefined"])
             is_hdr_source = bool(color_metadata and color_metadata["is_hdr"])
             tonemap_this_file = options["tonemap"] and is_hdr_source
 
@@ -801,12 +993,12 @@ def main():
                 current_color_flags = bt709_flags
                 # build_vapoursynth_script picks libplacebo or the CPU fallback and
                 # logs which one it settled on.
-                print(f"{BLUE}[Dispatch] HDR source detected; tonemapping HDR to SDR (BT.709).{RESET}")
-            elif is_hdr_source and ad.is_hdr_fork(options["fork"]):
+                print(f"{BLUE}[Dispatch] HDR source detected ({color_metadata['transfer'] or 'unknown transfer'}); tonemapping HDR to SDR (BT.709).{RESET}")
+            elif is_hdr_source and (ad.is_hdr_fork(options["fork"]) or ad.is_tritium_fork(options["fork"])):
                 hdr_flags = ad.build_hdr_color_flags(color_metadata)
                 if hdr_flags:
                     current_color_flags = hdr_flags
-                    print(f"{BLUE}[Dispatch] HDR source detected; auto-applying SVT-AV1-HDR color settings:{RESET}")
+                    print(f"{BLUE}[Dispatch] HDR source detected; auto-applying HDR color settings:{RESET}")
                     print(f"{BLUE}[Dispatch]  {hdr_flags.strip()}{RESET}")
                 else:
                     ad.pause_for_hdr_color_settings(input_abspath_origin, color_metadata)
@@ -818,6 +1010,9 @@ def main():
             elif is_bt601:
                 current_color_flags = bt601_flags
                 print("[Dispatch] MediaInfo confirmed full BT.601 source.")
+            elif is_undefined_color:
+                current_color_flags = bt709_flags
+                print(f"{BLUE}[Dispatch] Source carries no colour metadata; tagging the encode BT.709.{RESET}")
 
             # 3. Build the VapourSynth input script from settings.txt
             # Condor takes a .vpy directly, so the crop/downscale/dehalo/denoise/
@@ -852,9 +1047,9 @@ def main():
             if config_has_scenes(config_path) and config_scene_cuts(config_path) != cuts:
                 try:
                     os.remove(config_path)
-                    print("[Dispatch] The saved Condor config was built from an older scene list; discarding it.")
+                    print("[Dispatch] The saved Av1an config was built from an older scene list; discarding it.")
                 except OSError as e:
-                    print(f"{RED}[Dispatch] Warning: could not remove the stale Condor config: {e}{RESET}")
+                    print(f"{RED}[Dispatch] Warning: could not remove the stale Av1an config: {e}{RESET}")
                 if os.path.isdir(condor_temp_dir):
                     try:
                         shutil.rmtree(condor_temp_dir)
@@ -867,7 +1062,7 @@ def main():
             # A config that already has scenes is a run that was interrupted:
             # leave it alone so Condor resumes from its own temp folder.
             if config_has_scenes(config_path):
-                print("[Dispatch] Existing Condor config found; resuming that encode.")
+                print("[Dispatch] Existing Av1an config found; resuming that encode.")
                 print(f"[Dispatch] Delete temp\\{basename}-condor.json to start it over.")
             else:
                 if os.path.exists(config_path):
@@ -875,7 +1070,7 @@ def main():
                     os.remove(config_path)
 
                 cmd_init = [
-                    condor_exe, "init",
+                    av1an_exe, "init",
                     vpy_abspath,
                     av1_output,
                     "--config-file", config_path,
@@ -892,16 +1087,16 @@ def main():
                 if workers:
                     cmd_init.extend(["-w", workers])
 
-                print("[Dispatch] Building Condor configuration...")
+                print("[Dispatch] Building Av1an configuration...")
                 print(f"[Dispatch] Command: {subprocess.list2cmdline(cmd_init)}")
                 try:
                     subprocess.check_call(cmd_init, cwd=video_input_dir)
                 except subprocess.CalledProcessError:
-                    print(f"{RED}[Dispatch] Condor could not build a configuration for this file.{RESET}")
+                    print(f"{RED}[Dispatch] Av1an could not build a configuration for this file.{RESET}")
                     continue
 
                 scene_count = inject_scenes(config_path, cuts)
-                print(f"[Dispatch] Wrote {scene_count} scenes from {json_file} into the Condor config.")
+                print(f"[Dispatch] Wrote {scene_count} scenes from {json_file} into the Av1an config.")
                 if detected_frames and cuts[-1][1] != int(detected_frames):
                     print(f"{RED}[Dispatch] Warning: scenes end at frame {cuts[-1][1]} but the scenes file reports {detected_frames} frames.{RESET}")
 
@@ -916,10 +1111,22 @@ def main():
                 print(f"{RED}[Dispatch] ERROR: Could not write the target profile into {os.path.basename(config_path)}: {e}{RESET}")
                 continue
 
+            # The probe preset goes into the config for the same reason, and on
+            # resumes too, so editing TQ_SPEED takes effect on a config that was
+            # built by an earlier run.
+            try:
+                probe_speed_change = apply_probe_speed(config_path, tq_speed, final_speed)
+            except Exception as e:
+                print(f"{RED}[Dispatch] ERROR: Could not write the probe preset into {os.path.basename(config_path)}: {e}{RESET}")
+                continue
+            if probe_speed_change == "cleared":
+                print(f"[Dispatch] TQ_SPEED now matches FINAL_SPEED; the saved probe "
+                      f"parameters were removed, so probes run at --preset {final_speed}.")
+
             purge_empty_scene_files(condor_temp_dir)
 
             cmd_condor = [
-                condor_exe,
+                av1an_exe,
                 "--config-file", config_path,
                 "--temp", condor_temp_dir,
                 "--skip-scd",
@@ -931,10 +1138,11 @@ def main():
             if options["verbose"]:
                 cmd_condor.append("--verbose")
 
-            print("[Dispatch] Starting Condor Encoding...")
+            print("[Dispatch] Starting Av1an Encoding...")
             print(f"svt-av1 fork: {ad.svt_fork_display_name(options['fork'])}")
             report_target_quality(metric, target, min_quantizer or "encoder default",
-                                  max_quantizer or "encoder default", target_profile)
+                                  max_quantizer or "encoder default", target_profile,
+                                  tq_speed, final_speed)
             print(f"[Dispatch] Command: {subprocess.list2cmdline(cmd_condor)}")
 
             condor_started_at = time.monotonic()
@@ -998,6 +1206,7 @@ def main():
                 }
                 timing_reports.append(timing_report)
                 print_condor_timing_report(timing_report)
+                print_crf_graph(filename, config_path, metric, target)
 
                 newly_detected_files = ad.scan_for_new_input_files(video_input_dir, extensions, known_input_files)
                 if newly_detected_files:
@@ -1025,11 +1234,11 @@ def main():
     )
 
     print("\n" + "=" * 80)
-    print("Condor Batch Complete.")
+    print("Av1an Batch Complete.")
     print("=" * 80)
 
     if timing_reports:
-        print("\nFinal Condor time reports:")
+        print("\nFinal Av1an time reports:")
         for timing_report in timing_reports:
             print_condor_timing_report(timing_report)
 

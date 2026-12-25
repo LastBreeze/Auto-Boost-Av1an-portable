@@ -13,7 +13,7 @@ TOOLS_DIR = os.path.join("..", "tools")
 # --- Encoding safety -------------------------------------------------------
 # On Windows the "Language for non-Unicode programs" region setting decides the
 # ANSI codepage (cp932 for Japanese, cp1251 for Russian, ...). Python's text
-# mode follows that codepage, but the tools shipped here (condor.exe,
+# mode follows that codepage, but the tools shipped here (av1an.exe,
 # SvtAv1EncApp.exe) print UTF-8, and this file itself is UTF-8. Decoding UTF-8
 # bytes as cp932 raises UnicodeDecodeError, which killed the tagging step.
 # Everything below therefore reads bytes and decodes them defensively, so the
@@ -84,6 +84,7 @@ _make_console_lenient()
 BAT_SETTINGS_KEYS = (
     "condor_params",
     "FINAL_SPEED",
+    "TQ_SPEED",
     "fork",
     "METRIC",
     "TARGET",
@@ -229,6 +230,7 @@ def parse_condor_batch(batch_name):
     settings = {
         "condor_params": "",
         "FINAL_SPEED": "4",
+        "TQ_SPEED": "",
         "fork": "essential",
         "METRIC": "ssimulacra2",
         "TARGET": "",
@@ -314,6 +316,14 @@ def build_target_quality_string(config):
     if profile:
         parts.append(f"--target-profile {profile}")
 
+    # TQ_SPEED is only worth recording when it differs from FINAL_SPEED: equal
+    # values are what Condor does anyway, so the tag would say nothing. A .bat
+    # written before TQ_SPEED existed has no value at all and lands here too.
+    tq_speed = (config.get("TQ_SPEED") or "").strip()
+    final_speed = (config.get("FINAL_SPEED") or "4").strip()
+    if tq_speed and tq_speed != final_speed:
+        parts.append(f'--tq-params "--preset {tq_speed}"')
+
     return " ".join(parts)
 
 
@@ -390,7 +400,7 @@ def main():
     # only the SVT-AV1 settings belong inside settings: "...".
     head = " ".join(
         part for part in (
-            f"Auto-Boost-Av1an {script_version} Condor target quality",
+            f"Auto-Boost-Av1an {script_version} Av1an target quality",
             target_quality_str,
             svt_version,
         ) if part

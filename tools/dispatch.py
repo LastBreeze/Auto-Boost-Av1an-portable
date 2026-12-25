@@ -37,6 +37,7 @@ except Exception:  # pragma: no cover - wakepy ships with the package
     keep = _KeepFallback()
 
 from svt_fork_setup import setup_svt_av1_fork
+import scene_method
 import source_filter
 
 BLUE = "\033[94m"
@@ -209,7 +210,7 @@ def scene_detection_env():
     """Environment for scene detection subprocesses.
 
     Forces unbuffered Python output so live progress lines from
-    Progressive-Scene-Detection.py are visible in the parent console.
+    the scene detection script are visible in the parent console.
     """
     env = os.environ.copy()
     env["PYTHONUNBUFFERED"] = "1"
@@ -226,6 +227,10 @@ def scene_detection_env():
 # =========================================================================
 
 SIMPLE_EXPLANATION_SCENE_DETECTION = (
+    "Using Scxvid for scene detection to break the video into chunks for visual metrics\n"
+    "quality measuring and parallel encoding for increased encoding speed."
+)
+SIMPLE_EXPLANATION_PROGRESSIVE_SCENE_DETECTION = (
     "Using VapourSynth and x264 for scene detection to break the video into chunks for\n"
     "visual metrics quality measuring and parallel encoding for increased encoding speed."
 )
@@ -304,7 +309,7 @@ except ImportError:
 
 ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 SCENE_PROGRESS_RE = re.compile(
-    r"Frame\s+(\d+)\s*/\s*([\d.]+)%\s*/\s*(VapourSynth|x264) based scene detection"
+    r"Frame\s+(\d+)\s*/\s*([\d.]+)%\s*/\s*(VapourSynth|x264|Scxvid) based scene detection"
     r"(?:\s+\w+)?\s*/\s*([\d.]+)\s*fps"
 )
 MUX_PROGRESS_RE = re.compile(r"[Pp]rogress:\s*(\d+)\s*%")
@@ -360,27 +365,32 @@ def print_captured_tail(label, lines):
         print(f"  {line}")
 
 
-def run_scene_detection_simple(cmd, cwd, env):
-    """Run Progressive-Scene-Detection.py behind two Essential-style progress
-    bars (VapourSynth + x264) with a short explanation underneath.
+def run_scene_detection_simple(cmd, cwd, env, method):
+    """Run the scene detection script behind Essential-style progress bars with
+    a short explanation underneath: one bar for Scxvid, two (VapourSynth + x264)
+    for Progressive-Scene-Detection.py.
 
     Returns the subprocess return code."""
     console = Console()
     progress = essential_style_progress(console)
-    vs_task = progress.add_task(simple_description("VapourSynth scene detection"),
-                                total=100.0, fps=None)
-    x264_task = progress.add_task(simple_description("x264 scene detection"),
-                                  total=100.0, fps=None)
-    renderable = PhaseRenderable(progress, SIMPLE_EXPLANATION_SCENE_DETECTION)
+    if method == scene_method.PROGRESSIVE:
+        detectors = ("VapourSynth", "x264")
+        explanation = SIMPLE_EXPLANATION_PROGRESSIVE_SCENE_DETECTION
+    else:
+        detectors = ("Scxvid",)
+        explanation = SIMPLE_EXPLANATION_SCENE_DETECTION
+    tasks = {name: progress.add_task(simple_description(f"{name} scene detection"),
+                                     total=100.0, fps=None)
+             for name in detectors}
+    renderable = PhaseRenderable(progress, explanation)
     other_lines = collections.deque(maxlen=40)
 
     def on_line(line):
         match = SCENE_PROGRESS_RE.search(line)
-        if match:
+        if match and match.group(3) in tasks:
             percent = min(100.0, float(match.group(2)))
             fps = float(match.group(4))
-            task = vs_task if match.group(3) == "VapourSynth" else x264_task
-            progress.update(task, completed=percent, fps=fps)
+            progress.update(tasks[match.group(3)], completed=percent, fps=fps)
         else:
             other_lines.append(line)
 
@@ -392,8 +402,8 @@ def run_scene_detection_simple(cmd, cwd, env):
                 stream_subprocess_lines(proc, on_line)
                 returncode = proc.wait()
                 if returncode == 0:
-                    progress.update(vs_task, completed=100.0)
-                    progress.update(x264_task, completed=100.0)
+                    for task in tasks.values():
+                        progress.update(task, completed=100.0)
             finally:
                 if proc.poll() is None:
                     proc.terminate()
@@ -466,16 +476,40 @@ def run_quiet(cmd, cwd, label):
     return proc.returncode
 
 
+MULTI_SETTINGS_KEY = "__multi__"
+
+
 def parse_settings_lines(lines):
-    """Parse settings.txt lines into a case-insensitive key/value dict."""
+    """Parse settings.txt lines into a case-insensitive key/value dict.
+
+    A key repeated on several lines still resolves to its last value, but every
+    value it was given is also kept under MULTI_SETTINGS_KEY so settings that
+    accept a list of locations (ntfy=) can walk all of them."""
     settings = {}
+    multi = {}
     for line in lines:
         line = line.strip()
         if not line or line.startswith(("#", ";", "[")) or "=" not in line:
             continue
         key, value = line.split("=", 1)
-        settings[key.strip().lower()] = value.strip()
+        key = key.strip().lower()
+        value = value.strip()
+        settings[key] = value
+        multi.setdefault(key, []).append(value)
+    settings[MULTI_SETTINGS_KEY] = multi
     return settings
+
+
+def get_settings_values(settings, key_name):
+    """Every value settings.txt gave a key, in file order. Falls back to the
+    single value for dicts that did not come from parse_settings_lines()."""
+    settings = settings or {}
+    multi = settings.get(MULTI_SETTINGS_KEY) or {}
+    values = multi.get(key_name.lower())
+    if values:
+        return list(values)
+    single = settings.get(key_name.lower())
+    return [single] if single else []
 
 
 def load_script_settings(settings_path):
@@ -642,6 +676,8 @@ def svt_fork_display_name(fork):
         return "HDR"
     if fork_key in ("5fish", "svt-av1-psy", "psy"):
         return "psy 5fish"
+    if fork_key in ("svt-av1-tritium", "tritium"):
+        return "Tritium"
     if fork_key == "custom":
         return "custom"
     return (fork or "essential").strip() or "Essential"
@@ -657,11 +693,34 @@ def is_hdr_fork(fork):
     return (fork or "").strip().lower() in ("svt-av1-hdr", "hdr")
 
 
+def is_tritium_fork(fork):
+    return (fork or "").strip().lower() in ("svt-av1-tritium", "tritium")
+
+
+def mc_denoise_requires_no_lp(fork, args):
+    """SVT-AV1-Tritium's --mc-denoise must run without --lp. True when the fork
+    is tritium and --fast-params or --final-params contains --mc-denoise."""
+    if not is_tritium_fork(fork):
+        return False
+    for i, a in enumerate(args):
+        if a in ("--fast-params", "--final-params") and i + 1 < len(args):
+            if re.search(r"(?<!\S)--mc-denoise(?!\S)", args[i + 1] or ""):
+                return True
+    return False
+
+
+# MediaInfo values that carry no usable colour information.
+UNSPECIFIED_COLOR_VALUES = (
+    "", "unspecified", "undefined", "unknown", "reserved", "not applicable", "n/a",
+)
+
+
 def parse_mediainfo_color_metadata(mediainfo_text):
     """Return detected color metadata from MediaInfo text."""
     metadata = {
         "primaries": "",
         "transfer": "",
+        "transfer_original": "",
         "matrix": "",
         "hdr_format": "",
         "chroma_position": "",
@@ -673,6 +732,7 @@ def parse_mediainfo_color_metadata(mediainfo_text):
         "is_bt709": False,
         "is_bt601": False,
         "is_hdr": False,
+        "is_undefined": False,
     }
     for line in mediainfo_text.splitlines():
         if ":" not in line:
@@ -685,6 +745,8 @@ def parse_mediainfo_color_metadata(mediainfo_text):
             metadata["primaries"] = value
         elif key_l == "transfer characteristics":
             metadata["transfer"] = value
+        elif key_l == "transfer_characteristics_original":
+            metadata["transfer_original"] = value
         elif key_l == "matrix coefficients":
             metadata["matrix"] = value
         elif key_l == "hdr format":
@@ -704,6 +766,13 @@ def parse_mediainfo_color_metadata(mediainfo_text):
         elif key_l == "maximum frame-average light level":
             metadata["max_fall"] = value
 
+    # Backward-compatible HLG: the headline value is only "BT.2020 (10-bit)" and
+    # the real curve shows up as "transfer_characteristics_Original: HLG / ...".
+    if map_transfer_code(metadata["transfer"]) not in ("16", "18"):
+        original_code = map_transfer_code(metadata["transfer_original"])
+        if original_code in ("16", "18"):
+            metadata["transfer"] = "HLG" if original_code == "18" else "PQ"
+
     prim_l = metadata["primaries"].lower()
     trans_l = metadata["transfer"].lower()
     mat_l = metadata["matrix"].lower()
@@ -720,6 +789,15 @@ def parse_mediainfo_color_metadata(mediainfo_text):
     )
     metadata["is_hdr"] = any(marker in hdr_format_l for marker in hdr_markers) or any(
         marker in text for text in (prim_l, trans_l, mat_l) for marker in hdr_markers
+    )
+    # Untagged source: MediaInfo either omits the colour lines altogether or
+    # prints a placeholder. Nothing then tells the encoder - or the player -
+    # what the samples mean, so these are tagged BT.709 further down.
+    metadata["is_undefined"] = (
+        not metadata["is_hdr"]
+        and prim_l in UNSPECIFIED_COLOR_VALUES
+        and trans_l in UNSPECIFIED_COLOR_VALUES
+        and mat_l in UNSPECIFIED_COLOR_VALUES
     )
     return metadata
 
@@ -933,7 +1011,7 @@ def pause_for_hdr_color_settings(input_path, color_metadata):
     print("\n" + "=" * 80)
     print(f"{RED}[Dispatch] ERROR: HDR color settings are detected in the input file, but they could not be auto-mapped.{RESET}")
     print(f"{RED}[Dispatch] Input: {os.path.basename(input_path)}{RESET}")
-    print(f"{RED}[Dispatch] You need to manually edit the color settings for your .bat file before using the SVT-AV1-HDR fork,{RESET}")
+    print(f"{RED}[Dispatch] You need to manually edit the color settings for your .bat file before using this fork,{RESET}")
     print(f"{RED}[Dispatch] or set tonemap=True in the .bat to tonemap HDR to SDR.{RESET}")
     print(f"{RED}[Dispatch] Detected color settings:{RESET}")
     print(f"{RED}[Dispatch]   Color primaries: {color_metadata.get('primaries') or 'unknown'}{RESET}")
@@ -970,18 +1048,9 @@ def resolve_configured_path(configured_path, root_dir, tools_dir, default_filena
     return os.path.join(root_dir, configured_path)
 
 
-def read_ntfy_config(settings, root_dir, tools_dir):
-    ntfy_path_setting = (settings or {}).get("ntfy", "").strip()
-    if ntfy_path_setting.lower() in ("", "false", "off", "none", "disabled"):
-        if not ntfy_path_setting:
-            ntfy_path_setting = os.path.join(tools_dir, "ntfy.txt")
-        else:
-            return {}, None
-    ntfy_path = resolve_configured_path(ntfy_path_setting, root_dir, tools_dir)
-    if not os.path.exists(ntfy_path):
-        # Notifications are optional; a missing ntfy.txt should be silent.
-        return {}, None
-
+def read_ntfy_file(ntfy_path):
+    """Parse one ntfy.txt. Returns an empty dict when it cannot be read; a
+    missing or broken notification config is never fatal."""
     config = {}
     try:
         with open(ntfy_path, "r", encoding="utf-8", errors="replace") as f:
@@ -995,9 +1064,32 @@ def read_ntfy_config(settings, root_dir, tools_dir):
                 elif "secretword" not in config:
                     # Backward compatibility with older one-line ntfy.txt files.
                     config["secretword"] = stripped
-    except Exception as e:
-        print(f"[Dispatch] Warning: Could not read ntfy settings from {ntfy_path}: {e}")
-    return config, ntfy_path
+    except Exception:
+        # Notifications are optional; an unreadable ntfy.txt stays silent.
+        return {}
+    return config
+
+
+def read_ntfy_config(settings, root_dir, tools_dir):
+    """Walk every ntfy= location in settings.txt, in file order, and return the
+    first one that exists and names a secret word. settings.txt may list several
+    (ntfy=c:\ntfy.txt plus ntfy=d:\ntfy.txt) because the drive holding the
+    config varies per machine, so a location that is not there is skipped
+    without a word and the next one still gets its turn."""
+    path_settings = get_settings_values(settings, "ntfy") or [""]
+    for ntfy_path_setting in path_settings:
+        ntfy_path_setting = (ntfy_path_setting or "").strip()
+        if ntfy_path_setting.lower() in ("false", "off", "none", "disabled"):
+            # An explicit off switch only disables its own entry: a real path on
+            # another ntfy= line is an opt-in that should still be honoured.
+            continue
+        ntfy_path = resolve_configured_path(ntfy_path_setting, root_dir, tools_dir)
+        if not os.path.exists(ntfy_path):
+            continue
+        config = read_ntfy_file(ntfy_path)
+        if config.get("secretword", "").strip():
+            return config, ntfy_path
+    return {}, None
 
 
 def send_ntfy_notification(settings, root_dir, tools_dir, title, message):
@@ -1005,8 +1097,7 @@ def send_ntfy_notification(settings, root_dir, tools_dir, title, message):
     secret_word = ntfy_config.get("secretword", "").strip()
     pc_name = ntfy_config.get("pcname", "").strip() or "this PC"
     if not secret_word:
-        if ntfy_path:
-            print(f"[Dispatch] ntfy not sent; secretword missing or empty in: {ntfy_path}")
+        # No usable ntfy.txt in any configured location; say nothing.
         return False
 
     body = f"{message}\nPC: {pc_name}"
@@ -1026,8 +1117,8 @@ def send_ntfy_notification(settings, root_dir, tools_dir, title, message):
             response.read()
         print("[Dispatch] ntfy notification sent.")
         return True
-    except Exception as e:
-        print(f"[Dispatch] Warning: Failed to send ntfy notification: {e}")
+    except Exception:
+        # Only a notification that actually went out is worth a line.
         return False
 
 WINDOWS_MAX_PATH = 260
@@ -1371,20 +1462,21 @@ def main():
     # Read (and if hand-edited/mis-encoded, repair) the shared worker-count
     # config up front, so every later consumer sees a clean file and value.
     cfg_workers = read_and_repair_workercount_config(tools_dir)
-
+    
     video_input_dir = os.path.join(root_dir, "video-input")
     video_output_dir = os.path.join(root_dir, "video-output")
     temp_dir = os.path.join(root_dir, "temp")
-
+    
     # Scripts
     av1an_script = os.path.join(tools_dir, "Auto-Boost-Av1an.py")
-    scene_detect_script = os.path.join(tools_dir, "Progressive-Scene-Detection.py")
+    scene_detect_method = scene_method.read_method()  # settings.txt, Progressive-Scene-Detection=
+    scene_detect_script = scene_method.script_path(scene_detect_method)
     tag_script = os.path.join(tools_dir, "tag.py")
     mux_script = os.path.join(tools_dir, "mux.py")
-
+    
     # Locate MediaInfo
     mediainfo_exe = os.path.join(tools_dir, "MediaInfo_CLI", "MediaInfo.exe")
-
+    
     # --- Ensure Directories Exist ---
     if not os.path.exists(video_input_dir):
         os.makedirs(video_input_dir)
@@ -1454,7 +1546,7 @@ def main():
         print(f"[Dispatch] Warning: settings.txt not found at {settings_src}")
 
     ntfy_settings = load_script_settings(settings_src)
-
+        
     # Extract dispatcher-only options and worker count for logic checks
     worker_count = None
     selected_fork = "essential"
@@ -1477,6 +1569,11 @@ def main():
             # repaired config value so a clean integer always reaches
             # Auto-Boost-Av1an.py.
             raw_workers = args[idx + 1]
+            if str(raw_workers).strip().lower() == "auto":
+                # av1an benchmarks the worker count itself (optimized .bat)
+                passthrough_args.extend([arg, "auto"])
+                idx += 2
+                continue
             val = sanitize_worker_value(
                 raw_workers, str(cfg_workers) if cfg_workers else "1")
             if val != str(raw_workers).strip():
@@ -1529,6 +1626,11 @@ def main():
             worker_count = int(custom_enc)
             _override_flag_value("--workers", custom_enc)
             print(f"\033[94m[Dispatch] Using optimized av1an worker count from bat: {custom_enc}\033[0m")
+        else:
+            # av1an benchmarks the worker count itself, on the real scenes and
+            # encoder settings, before each encode.
+            _override_flag_value("--workers", "auto")
+            print("\033[94m[Dispatch] Worker count: av1an benchmarks it for each encode\033[0m")
 
         custom_ssimu2_tool = bat_opt.get("custom-ssim2-tool", "").strip()
         if custom_ssimu2_tool:
@@ -1560,17 +1662,21 @@ def main():
     if not strip_lp_3 and cfg_workers == 1:
         print("\033[93m[Dispatch] workercount-config.txt says 1 worker - setting --lp mode to default auto parallelism\033[0m")
         strip_lp_3 = True
+    # SVT-AV1-Tritium's --mc-denoise must run without any --lp setting.
+    strip_all_lp = mc_denoise_requires_no_lp(selected_fork, args)
+    if strip_all_lp:
+        print("\033[93m[Dispatch] Tritium --mc-denoise detected - removing --lp from encoder params\033[0m")
 
     # --- Gather Input Files ---
     input_files = gather_input_files(video_input_dir, extensions)
     known_input_files = set(input_files)
-
+    
     if not input_files:
         print(f"[Dispatch] No video files found in {video_input_dir}")
         sys.exit(0)
 
     warn_and_pause_if_paths_too_long(input_files, video_output_dir, temp_dir)
-
+        
     if not simple_mode:
         print(f"[Dispatch] Found {len(input_files)} files to process.")
 
@@ -1583,14 +1689,14 @@ def main():
         input_index += 1
         filename = os.path.basename(input_abspath_origin)
         basename = os.path.splitext(filename)[0]
-
+        
         # Final destination for the encoded file
         final_output_path = os.path.join(video_output_dir, basename + "-output.mkv")
-
+        
         print("\n" + "="*80)
         print(f"Processing: {filename}")
         print("="*80)
-
+        
         if os.path.exists(final_output_path):
             print(f"[Dispatch] Output file already exists: {final_output_path}")
             print("[Dispatch] Skipping...")
@@ -1606,18 +1712,22 @@ def main():
             # 1. Scene Detection
             json_file = f"{basename}_scenedetect.json"
             json_abspath = os.path.join(temp_dir, json_file)
-
+            
             scenes_override = source_filter.read_override()
             scenes_are_current = (os.path.exists(json_abspath)
                                   and source_filter.scenes_marker_matches(json_abspath, scenes_override))
             if scenes_are_current:
                 print(f"[Dispatch] Skipping scene detection (JSON exists in temp): {json_file}")
+                method_notice = scene_method.reuse_notice(json_abspath, scene_detect_method)
+                if method_notice:
+                    print(f"[Dispatch] {method_notice}")
             else:
                 if os.path.exists(json_abspath):
                     # Scene frame numbers only line up with the .vpy while both
                     # decode the source the same way.
                     print("[Dispatch] Source filter changed since these scenes were detected; re-running scene detection.")
-                print("[Dispatch] Running Scene Detection...")
+                if verbose_mode:
+                    print("[Dispatch] Running Scene Detection...")
                 cmd_scene = [
                     sys.executable,
                     scene_detect_script,
@@ -1628,21 +1738,24 @@ def main():
                 try:
                     if simple_mode:
                         scene_rc = run_scene_detection_simple(
-                            cmd_scene, cwd=temp_dir, env=scene_detection_env())
+                            cmd_scene, cwd=temp_dir, env=scene_detection_env(),
+                            method=scene_detect_method)
                         if scene_rc != 0:
                             raise subprocess.CalledProcessError(scene_rc, cmd_scene)
                     else:
                         subprocess.check_call(cmd_scene, cwd=temp_dir, env=scene_detection_env())
                     source_filter.write_scenes_marker(json_abspath, scenes_override)
+                    scene_method.write_marker(json_abspath, scene_detect_method)
                 except subprocess.CalledProcessError:
                     print("[Dispatch] Scene detection failed.")
                 finally:
                     scene_elapsed = time.monotonic() - scene_started_at
-
+            
             # 2. Color Space Detection / HDR handling
             color_metadata = detect_color_metadata(input_abspath_origin, mediainfo_exe)
             is_bt709 = bool(color_metadata and color_metadata["is_bt709"])
             is_bt601 = bool(color_metadata and color_metadata["is_bt601"])
+            is_undefined_color = bool(color_metadata and color_metadata["is_undefined"])
             is_hdr_source = bool(color_metadata and color_metadata["is_hdr"])
             tonemap_this_file = tonemap_enabled and is_hdr_source
 
@@ -1654,13 +1767,13 @@ def main():
                 current_color_flags = bt709_flags
                 # Auto-Boost-Av1an.py picks libplacebo or the CPU fallback when it
                 # builds the .vpy and logs which one it settled on.
-                print(f"{BLUE}[Dispatch] HDR source detected; tonemapping HDR to SDR (BT.709).{RESET}")
-            elif is_hdr_source and is_hdr_fork(selected_fork):
-                # Auto detect: build SVT-AV1-HDR color settings from MediaInfo.
+                print(f"{BLUE}[Dispatch] HDR source detected ({color_metadata['transfer'] or 'unknown transfer'}); tonemapping HDR to SDR (BT.709).{RESET}")
+            elif is_hdr_source and (is_hdr_fork(selected_fork) or is_tritium_fork(selected_fork)):
+                # Auto detect: build the HDR color settings from MediaInfo.
                 hdr_flags = build_hdr_color_flags(color_metadata)
                 if hdr_flags:
                     current_color_flags = hdr_flags
-                    print(f"{BLUE}[Dispatch] HDR source detected; auto-applying SVT-AV1-HDR color settings:{RESET}")
+                    print(f"{BLUE}[Dispatch] HDR source detected; auto-applying HDR color settings:{RESET}")
                     print(f"{BLUE}[Dispatch]  {hdr_flags.strip()}{RESET}")
                 else:
                     pause_for_hdr_color_settings(input_abspath_origin, color_metadata)
@@ -1678,6 +1791,10 @@ def main():
                 current_color_flags = bt601_flags
                 if not simple_mode:
                     print("[Dispatch] MediaInfo confirmed full BT.601 source.")
+            elif is_undefined_color:
+                current_color_flags = bt709_flags
+                if not simple_mode:
+                    print(f"{BLUE}[Dispatch] Source carries no colour metadata; tagging the encode BT.709.{RESET}")
 
             # 3. Encoding
             work_dir = os.path.join(temp_dir, basename)
@@ -1709,9 +1826,13 @@ def main():
                 "--scenes", json_file,
             ]
             final_cmd.extend(["--arch", arch])
+            # Fast pass uses the global worker count (tools\workercount-config.txt);
+            # the final pass keeps the .bat's own --workers value.
+            if cfg_workers:
+                final_cmd.extend(["--fast-workers", str(cfg_workers)])
             if tonemap_this_file:
                 final_cmd.extend(["--tonemap", "true"])
-
+            
             skip_next = False
             for i, a in enumerate(args):
                 if skip_next:
@@ -1724,7 +1845,9 @@ def main():
                     final_cmd.append(a)
                     if i + 1 < len(args):
                         param_str = args[i + 1]
-                        if strip_lp_3:
+                        if strip_all_lp:
+                            param_str = re.sub(r"\s*(?<!\S)--lp\s+\d+(?!\S)", "", param_str)
+                        elif strip_lp_3:
                             param_str = param_str.replace("--lp 3", "")
                         if current_color_flags:
                             param_str += current_color_flags
@@ -1737,7 +1860,7 @@ def main():
                         final_cmd.append("")
                 else:
                     final_cmd.append(a)
-
+            
             if not simple_mode:
                 print(f"[Dispatch] Processing {filename}...")
                 print("[Dispatch] Starting Encoding...")
@@ -1871,7 +1994,7 @@ def main():
                 if newly_detected_files:
                     warn_and_pause_if_paths_too_long(newly_detected_files, video_output_dir, temp_dir)
                     input_files.extend(newly_detected_files)
-
+        
         except Exception as e:
             print(f"[Dispatch] Critical Error during processing: {e}")
             send_ntfy_notification(
