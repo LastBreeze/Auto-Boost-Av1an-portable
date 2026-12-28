@@ -564,16 +564,16 @@ core.max_cache_size = scene_memory.cache_mb(core.max_cache_size)
 # ---------------------------------------------------------------------
 source_filter_override = None
 if not source_is_bt2020:
-    source_filter_override = source_filter.read_override()
+    source_filter_override = source_filter.effective_override(input_file.expanduser().resolve())
     if source_filter_override == source_filter.BESTSOURCE and not hasattr(core, "bs"):
-        print("\r\033[K\033[33mWarning: tools\\source-filter-override.txt selects BestSource but the "
+        print("\r\033[K\033[33mWarning: this source needs BestSource (VC-1 or tools\\source-filter-override.txt) but the "
               "BestSource VapourSynth plugin (`bs`) is not installed. Falling back to ffms2 for scene "
               "detection.\033[0m", flush=True)
         source_filter_override = None
     elif source_filter_override == source_filter.FFMS2 and not hasattr(core, "ffms2"):
         source_filter_override = None
     if source_filter_override is not None:
-        print(f"\r\033[KSource filter override: using {source_filter_override} for scene detection, "
+        print(f"\r\033[KSource filter: using {source_filter_override} for scene detection, "
               f"matching the encode's VapourSynth script", flush=True)
 
 

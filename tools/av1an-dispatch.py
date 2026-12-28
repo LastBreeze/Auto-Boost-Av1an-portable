@@ -817,8 +817,8 @@ def pause_for_long_paths(long_paths):
 
 def warn_and_pause_if_paths_too_long(input_files, video_output_dir, temp_dir):
     long_paths = []
-    index_suffix = source_filter.index_suffix(source_filter.resolve())
     for input_path in input_files:
+        index_suffix = source_filter.index_suffix(source_filter.resolve_for(input_path))
         filename = os.path.basename(input_path)
         basename = os.path.splitext(filename)[0]
         video_input_dir = os.path.dirname(input_path)
@@ -1542,9 +1542,9 @@ def build_vapoursynth_script(source_path, temp_dir, tools_dir, settings, autocro
 
     basename = Path(source_path).stem
     vpy_file = os.path.join(temp_dir, f"{basename}.vpy")
-    # ffms2 unless tools\source-filter-override.txt says otherwise. Each filter
+    # ffms2 unless the source is VC-1 or tools\source-filter-override.txt says otherwise. Each filter
     # names its index differently, so the cache path follows the choice.
-    active_source_filter = source_filter.resolve()
+    active_source_filter = source_filter.resolve_for(source_path)
     cache_file = source_filter.cache_path(temp_dir, basename, active_source_filter)
 
     do_downscale = setting_is_true(settings, "downscale", "False")
@@ -2537,7 +2537,9 @@ def main():
             json_file = f"{basename}_scenedetect.json"
             json_abspath = os.path.join(temp_dir, json_file)
             
-            scenes_override = source_filter.read_override()
+            scenes_override = source_filter.effective_override(input_abspath_origin)
+            if scenes_override and source_filter.read_override() is None:
+                print(f"{BLUE}[Dispatch] VC-1 source detected; using BestSource automatically.{RESET}")
             scenes_are_current = (os.path.exists(json_abspath)
                                   and source_filter.scenes_marker_matches(json_abspath, scenes_override))
             if scenes_are_current:
@@ -2654,7 +2656,7 @@ def main():
                         print(f"[Dispatch] Warning: could not compare with the previous VapourSynth script ({e}).")
             else:
                 av1an_input = input_abspath_origin
-                active_source_filter = source_filter.resolve()
+                active_source_filter = source_filter.resolve_for(input_abspath_origin)
                 crop_mode = resolve_crop_mode(settings, autocrop)
                 crop_values = resolve_crop_values(crop_mode, input_abspath_origin, tools_dir, settings)
                 report_crop_status(crop_mode, *crop_values)

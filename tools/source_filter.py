@@ -11,7 +11,8 @@ tools\\source-filter-override.txt, that tells the rest of the package which
 source filter to put in the .vpy scripts it generates. When that file is
 absent - which is the case for every existing install - read_override() returns
 None and every caller keeps its built-in default, so nothing changes until the
-user opts in.
+user opts in. The one exception is VC-1, which gets BestSource by itself (see
+effective_override).
 
 Consumers:
   * Auto-Boost-Av1an.py           (Auto-Boost two pass, via dispatch.py)
@@ -20,10 +21,12 @@ Consumers:
   * vspreview-dispatch.py         (the comparison preview)
 """
 
+import functools
 import json
 import os
 import re
 import shutil
+import subprocess
 
 FFMS2 = "ffms2"
 BESTSOURCE = "bestsource"
@@ -105,6 +108,130 @@ def read_override(base_dir=None):
 def resolve(base_dir=None, default=DEFAULT_FILTER):
     """The source filter to actually use: the override if set, else the default."""
     return read_override(base_dir) or default
+
+
+# --------------------------------------------------------------------- VC-1
+# VC-1 needs both filters' weak spots worked around:
+#   * ffms2 counts packets, not frames, and pads the end with duplicate frames;
+#     BestSource returns exactly what decodes, so VC-1 uses it automatically.
+#   * many VC-1 packets carry no presentation timestamp, which throws off the
+#     frame rate BestSource works out (22.66 fps for a 23.976 fps Blu-ray remux).
+#     The mux scripts therefore stamp the rate vc1_frame_rate() measures.
+
+VC1_CODECS = ("vc1", "wmv3")
+
+# Rates a measured value may be snapped to, as (numerator, denominator).
+STANDARD_FRAME_RATES = ((24000, 1001), (24, 1), (25, 1), (30000, 1001), (30, 1),
+                        (48000, 1001), (48, 1), (50, 1), (60000, 1001), (60, 1))
+# 23.976 and 24 are 0.1% apart, so this has to stay well under half of that.
+_RATE_TOLERANCE = 0.0004
+_RATE_WINDOW_SECONDS = 60
+
+
+def _ffprobe(source_path, *arguments):
+    """stdout of the package's ffprobe for the first video track, "" on failure."""
+    bundled = os.path.join(tools_dir(), "av1an", "ffprobe.exe")
+    exe = bundled if os.path.isfile(bundled) else shutil.which("ffprobe")
+    if exe is None:
+        return ""
+    path = str(source_path)
+    if path.startswith("\\\\?\\") and not path.startswith("\\\\?\\UNC"):
+        path = path[4:]
+    try:
+        result = subprocess.run(
+            [exe, "-v", "quiet", "-select_streams", "v:0", *arguments,
+             "-of", "default=noprint_wrappers=1", path],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return result.stdout if result.returncode == 0 else ""
+
+
+def _to_float(value):
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+@functools.lru_cache(maxsize=None)
+def is_vc1(source_path):
+    """True when the first video track of this file is VC-1."""
+    match = re.search(r"^codec_name=(\S+)", _ffprobe(source_path, "-show_entries", "stream=codec_name"),
+                      re.MULTILINE)
+    return bool(match) and match.group(1).lower() in VC1_CODECS
+
+
+def snap_frame_rate(value):
+    """The standard rate this value is, as (numerator, denominator), or None."""
+    for num, den in STANDARD_FRAME_RATES:
+        if value and abs(value * den / num - 1) <= _RATE_TOLERANCE:
+            return num, den
+    return None
+
+
+def _measured_rate(source_path, start):
+    """Coded frames per second over one window, from the packet decode times.
+
+    Every VC-1 packet has a decode time and is one frame, so this holds where
+    the container's own frame rate, or the presentation times, do not. None when
+    the window has too few packets to tell 23.976 from 24.
+    """
+    text = _ffprobe(source_path, "-read_intervals", f"{start:.3f}%+{_RATE_WINDOW_SECONDS}",
+                    "-show_entries", "packet=dts_time")
+    times = [_to_float(v) for v in re.findall(r"^dts_time=(\S+)", text, re.MULTILINE)]
+    if len(times) < 2 or None in times:
+        return None
+    span = times[-1] - times[0]
+    # Container times are rounded to 1 ms, so a short span is too imprecise.
+    return (len(times) - 1) / span if span >= 5 else None
+
+
+@functools.lru_cache(maxsize=None)
+def vc1_frame_rate(source_path):
+    """The true constant frame rate of a VC-1 file as (num, den).
+
+    Measured near the start, middle and end. None when the file is not VC-1,
+    when the windows disagree or match no standard rate (a really variable
+    source), and the caller then handles the file like any other.
+    """
+    if not is_vc1(source_path):
+        return None
+    text = _ffprobe(source_path, "-show_entries", "format=duration:stream=avg_frame_rate")
+    match = re.search(r"^duration=(\S+)", text, re.MULTILINE)
+    duration = (_to_float(match.group(1)) if match else None) or 0.0
+
+    starts = [0.0]
+    if duration > 4 * _RATE_WINDOW_SECONDS:
+        starts += [duration / 2, duration - 2 * _RATE_WINDOW_SECONDS]
+    measured = [_measured_rate(source_path, start) for start in starts]
+    if any(rate is not None for rate in measured):
+        rates = {snap_frame_rate(rate) for rate in measured if rate is not None}
+        return rates.pop() if len(rates) == 1 else None
+
+    # Only a few seconds long: what the container declares is all there is.
+    match = re.search(r"^avg_frame_rate=(\d+)/(\d+)", text, re.MULTILINE)
+    if match and int(match.group(2)):
+        return snap_frame_rate(int(match.group(1)) / int(match.group(2)))
+    return None
+
+
+def effective_override(source_path, base_dir=None):
+    """The filter this one source must use, or None for the built-in default.
+
+    The marker file wins, so an explicit ffms2 choice is respected; without one,
+    VC-1 gets BestSource. Scene detection and the encode both ask here, because
+    their frame counts have to agree.
+    """
+    override = read_override(base_dir)
+    if override is None and is_vc1(source_path):
+        return BESTSOURCE
+    return override
+
+
+def resolve_for(source_path, base_dir=None, default=DEFAULT_FILTER):
+    """resolve(), with the automatic BestSource choice for a VC-1 source."""
+    return effective_override(source_path, base_dir) or default
 
 
 def write_override(value, base_dir=None):

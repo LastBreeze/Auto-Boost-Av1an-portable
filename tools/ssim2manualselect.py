@@ -16,7 +16,7 @@ if not VS_PLUGINS_DIR.is_dir() and (BASE_DIR / "VapourSynth" / "vs-plugins").is_
     VS_PLUGINS_DIR = BASE_DIR / "VapourSynth" / "vs-plugins"
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
-# Vulkan is tools\vs-hip\turbo-vship v5.1.2-turbo.1: installing it copies the
+# Vulkan is tools\vs-hip\turbo-vship* folder: installing it copies the
 # whole folder (FFVship.exe, libvship.dll, ffms2.dll, libvship.lib).
 from vship_backends import install_vship, vship_dll_source
 

@@ -110,7 +110,7 @@ CONFIG_FILE = TOOLS_DIR / "workercount-ssimu2.txt"
 TEMP_DIR = TOOLS_DIR / "ssimu2_bench_temp"
 
 # FFVship / vs-hip paths per GPU variant live in tools\vship_backends.py. The
-# Vulkan build is the tools\vs-hip\turbo-vship v5.1.2-turbo.1 folder (FFVship.exe
+# Vulkan build is the tools\vs-hip\turbo-vship* folder (FFVship.exe
 # + libvship.dll + ffms2.dll + libvship.lib); it is never modified, and when its
 # libvship.dll is copied anywhere the whole folder's contents go with it.
 if str(TOOLS_DIR) not in sys.path:
@@ -211,7 +211,7 @@ def detect_gpu_vendor():
 
 # variant -> (vs-hip DLL source path, FFVship exe). Order matters only for
 # readability; the winner is chosen purely on measured fps. Vulkan is
-# turbo-vship: both its entries point into tools\vs-hip\turbo-vship v5.1.2-turbo.1.
+# turbo-vship: both its entries point into tools\vs-hip\turbo-vship* folder.
 GPU_BACKENDS = {
     variant: (VSHIP_DLL_SOURCES[variant], FFVSHIP_EXES[variant])
     for variant in ("nvidia", "amd", "vulkan")

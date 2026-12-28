@@ -285,6 +285,9 @@ def build_batch_file(ui, root_dir):
     is_anime = ask_is_anime()
 
     fast_params = shared_params(fork, fidelity, is_anime, luminance_bias)
+    if fork == "tritium" and grain_slug == "afg":
+        # Added quietly with Tritium's auto film grain; not shown in the menus.
+        grain_param += " --fgs-seed -1"
     final_params = f"{fast_params} {grain_param}{MC_DENOISE_FLAGS if mc_denoise else ''}"
 
     detail = f"-d{fidelity}" if fork == "essential" else ("-mcd" if mc_denoise else "")

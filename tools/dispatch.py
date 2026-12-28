@@ -1154,8 +1154,8 @@ def pause_for_long_paths(long_paths):
 
 def warn_and_pause_if_paths_too_long(input_files, video_output_dir, temp_dir):
     long_paths = []
-    index_suffix = source_filter.index_suffix(source_filter.resolve())
     for input_path in input_files:
+        index_suffix = source_filter.index_suffix(source_filter.resolve_for(input_path))
         filename = os.path.basename(input_path)
         basename = os.path.splitext(filename)[0]
         video_input_dir = os.path.dirname(input_path)
@@ -1713,7 +1713,9 @@ def main():
             json_file = f"{basename}_scenedetect.json"
             json_abspath = os.path.join(temp_dir, json_file)
             
-            scenes_override = source_filter.read_override()
+            scenes_override = source_filter.effective_override(input_abspath_origin)
+            if scenes_override and source_filter.read_override() is None:
+                print(f"{BLUE}[Dispatch] VC-1 source detected; using BestSource automatically.{RESET}")
             scenes_are_current = (os.path.exists(json_abspath)
                                   and source_filter.scenes_marker_matches(json_abspath, scenes_override))
             if scenes_are_current:

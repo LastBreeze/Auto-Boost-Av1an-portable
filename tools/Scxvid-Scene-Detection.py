@@ -104,11 +104,11 @@ def is_bt2020(file):
 def open_source(file, temp_dir):
     """Open the source with the same filter Progressive-Scene-Detection.py picks.
 
-    BestSource for BT.2020 (ffms2 can truncate those) or when
+    BestSource for BT.2020 (ffms2 can truncate those), VC-1, or when
     tools\\source-filter-override.txt asks for it, otherwise ffms2. The frame
     count has to match the .vpy av1an encodes from.
     """
-    bestsource = is_bt2020(file) or source_filter.read_override() == source_filter.BESTSOURCE
+    bestsource = is_bt2020(file) or source_filter.effective_override(file) == source_filter.BESTSOURCE
     if bestsource and not hasattr(core, "bs"):
         print("Warning: BestSource is not installed, using ffms2 for scene detection.", flush=True)
         bestsource = False

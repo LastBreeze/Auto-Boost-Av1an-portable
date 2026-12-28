@@ -1,5 +1,10 @@
 Changelog
 
+v4.0.1
+---------------------------------
+• Update turbo-vship to v5.1.2-turbo.2.
+• Add --fgs-seed -1 when when using svt-av1-tritium auto film grain, to address grain patterns.
+
 v4
 ---------------------------------
 • Update vs-zip to 25.0.0 for performance increase in cpu based SSIM2 metrics

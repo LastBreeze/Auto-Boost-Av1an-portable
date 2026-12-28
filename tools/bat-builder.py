@@ -145,7 +145,7 @@ def current_source_filter_label():
     """What the source filter menu entry shows for the current setting."""
     override = source_filter.read_override()
     if override is None:
-        return f"{source_filter.DEFAULT_FILTER} (default, no override file)"
+        return f"{source_filter.DEFAULT_FILTER} (default, BestSource for VC-1)"
     return f"{override} (set in tools\\{source_filter.OVERRIDE_FILENAME})"
 
 
@@ -173,7 +173,9 @@ def setup_source_filter():
         print("  1: ffms2 (default)")
         print("     Fast to index and light on disk. Seek based, so on a few")
         print("     awkward sources - open-GOP HDR/BT.2020 in particular - it can")
-        print("     return the wrong frames or stop short of the real end.\n")
+        print("     return the wrong frames or stop short of the real end.")
+        print("     Picking it here also forces it for VC-1 sources, which otherwise")
+        print("     use BestSource automatically.\n")
         print("  2: BestSource")
         print("     Decodes linearly and is frame exact, so it is the safer pick")
         print("     when ffms2 gives you a frame count mismatch, a truncated")
@@ -814,6 +816,9 @@ def build_script(cfg):
     elif fork == "tritium":
         fast_params = ""
         final_params = f"--lp 3{grain_flags_for(cfg)}{mc_denoise_flags_for(cfg)}"
+        if cfg.get("grain") == "auto":
+            # Added quietly with Tritium's auto film grain; not shown in the menus.
+            final_params += " --fgs-seed -1"
     elif fork == "custom":
         fast_params = ""
         final_params = "--lp 3 --photon-noise 200"

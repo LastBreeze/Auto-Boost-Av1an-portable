@@ -4,7 +4,8 @@ The NVIDIA and AMD vs-hip builds are single DLLs in tools\\vs-hip
 (libvship_NVIDIA.dll, libvship_AMD.dll) next to the FFVship_nvidia /
 FFVship_amd folders in tools\\FFVship.
 
-The Vulkan build is tools\\vs-hip\\turbo-vship v5.1.2-turbo.1, a folder holding
+The Vulkan build is the tools\\vs-hip folder whose name contains "turbo-vship"
+(e.g. turbo-vship v5.1.2-turbo.2; see find_turbo_vship_dir), a folder holding
 FFVship.exe, libvship.dll, ffms2.dll and libvship.lib that belong together.
 Nothing may ever be written into that folder. Whenever the Vulkan libvship has
 to be copied somewhere else (the VapourSynth plugin folder, tools\\av1an),
@@ -14,6 +15,7 @@ ffms2.dll included.
 
 import os
 import random
+import re
 import shutil
 from pathlib import Path
 
@@ -21,8 +23,37 @@ TOOLS_DIR = Path(__file__).resolve().parent
 VS_HIP_DIR = TOOLS_DIR / "vs-hip"
 FFVSHIP_DIR = TOOLS_DIR / "FFVship"
 
-TURBO_VSHIP_DIR_NAME = "turbo-vship v5.1.2-turbo.1"
-TURBO_VSHIP_DIR = VS_HIP_DIR / TURBO_VSHIP_DIR_NAME
+TURBO_VSHIP_DIR_MARKER = "turbo-vship"
+
+
+def _natural_key(name):
+    """Sort key that orders version numbers numerically (turbo.10 > turbo.2)."""
+    return [int(part) if part.isdigit() else part
+            for part in re.split(r"(\d+)", name.lower())]
+
+
+def find_turbo_vship_dir():
+    """The turbo-vship folder in tools\\vs-hip, found by name.
+
+    Any folder whose name contains "turbo-vship" counts, so a new release
+    (turbo-vship v5.1.2-turbo.2, ...) works without editing the scripts.
+    Folders holding libvship.dll win over ones that don't; among those the
+    highest version by name is used. With none at all, returns a placeholder
+    path under vs-hip so the "not found" messages still name something useful.
+    """
+    try:
+        candidates = [p for p in VS_HIP_DIR.iterdir()
+                      if p.is_dir() and TURBO_VSHIP_DIR_MARKER in p.name.lower()]
+    except OSError:
+        candidates = []
+    if not candidates:
+        return VS_HIP_DIR / TURBO_VSHIP_DIR_MARKER
+    return max(candidates,
+               key=lambda p: ((p / "libvship.dll").exists(), _natural_key(p.name)))
+
+
+TURBO_VSHIP_DIR = find_turbo_vship_dir()
+TURBO_VSHIP_DIR_NAME = TURBO_VSHIP_DIR.name
 
 GPU_VARIANTS = ("nvidia", "amd", "vulkan")
 

@@ -11,7 +11,7 @@
 # Av1an:             Native Windows Version (in VapourSynth folder OR in PATH)
 # SVT-AV1:           Native Windows Version
 # FFmpeg:            Windows version
-# FFVship:           Native Windows Version (portable FFVship_nvidia/FFVship_amd folders, Vulkan = vs-hip\turbo-vship v5.1.2-turbo.1) for SSIMU2 metrics
+# FFVship:           Native Windows Version (portable FFVship_nvidia/FFVship_amd folders, Vulkan = the vs-hip\turbo-vship* folder) for SSIMU2 metrics
 # vs-zip:            Required for XPSNR (Default metric) and SSIMU2 fallback
 
 # Auto-Boost-Essential
@@ -134,7 +134,7 @@ def finish_cleanly(code=0):
     os._exit(code)
 
 
-ver_str = "v4"
+ver_str = "v4.0.1"
 
 # --- TOOL PATHS HELPER ---
 def resolve_tool(portable_path_str: str, binary_name: str) -> Path:
@@ -172,8 +172,10 @@ tools_dir = Path(__file__).parent.resolve()
 ffvship_nvidia_exe = resolve_tool(r"FFVship\FFVship_nvidia\FFVship.exe", "FFVship.exe")
 ffvship_amd_exe = resolve_tool(r"FFVship\FFVship_amd\FFVship.exe", "FFVship.exe")
 # Vulkan is turbo-vship: FFVship.exe runs in place from its own folder, which
-# must never be modified (see vship_backends.py).
-ffvship_vulkan_exe = resolve_tool(r"vs-hip\turbo-vship v5.1.2-turbo.1\FFVship.exe", "FFVship.exe")
+# must never be modified (see vship_backends.py). The folder is found by name:
+# any tools\vs-hip folder containing "turbo-vship".
+from vship_backends import TURBO_VSHIP_DIR
+ffvship_vulkan_exe = resolve_tool(str(TURBO_VSHIP_DIR / "FFVship.exe"), "FFVship.exe")
 ffvship_config_file = tools_dir / "workercount-ssimu2.txt"
 
 # Cropdetect remains a script path, usually local to the toolset
@@ -530,9 +532,9 @@ else:
 
 # Files
 vpy_file = tmp_dir / f"{src_file.stem}.vpy"
-# ffms2 unless tools\source-filter-override.txt says otherwise. The two filters
+# ffms2 unless the source is VC-1 or tools\source-filter-override.txt says otherwise. The two filters
 # name their index differently, so the cache path follows the choice.
-active_source_filter = source_filter.resolve()
+active_source_filter = source_filter.resolve_for(src_file)
 cache_file = source_filter.cache_path(tmp_dir, src_file.stem, active_source_filter)
 # Fast pass is now MKV
 fast_output_file = tmp_dir / f"{src_file.stem}_fastpass.mkv"
@@ -2092,7 +2094,7 @@ GPU_VARIANTS = ("nvidia", "amd", "vulkan")
 
 if str(tools_dir) not in sys.path:
     sys.path.insert(0, str(tools_dir))
-# Vulkan is turbo-vship (tools\vs-hip\turbo-vship v5.1.2-turbo.1): its DLL is
+# Vulkan is turbo-vship (tools\vs-hip\turbo-vship* folder): its DLL is
 # plain libvship.dll and installing it copies the whole folder.
 from vship_backends import install_vship, vship_dll_name, vship_dll_source
 

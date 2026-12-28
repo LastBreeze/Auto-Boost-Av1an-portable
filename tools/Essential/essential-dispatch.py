@@ -145,7 +145,11 @@ def encode(input_path, options, extra):
 
     work_dir = os.path.join(TEMP_DIR, f"{stem}-essential")
     ivf_path = os.path.join(INPUT_DIR, f"{stem}.ivf")
-    command = [sys.executable, os.path.join(INPUT_DIR, SCRIPT_NAME), "-i", filename,
+    # essential-runner.py starts the script unchanged and prints the fast pass
+    # size once stage 1 is done.
+    command = [sys.executable, os.path.join(ESSENTIAL_DIR, "essential-runner.py"),
+               os.path.join(work_dir, f"{stem}_fastpass.ivf"),
+               os.path.join(INPUT_DIR, SCRIPT_NAME), "-i", filename,
                "--temp", work_dir, "--fast-params", passes[0], "--final-params", passes[1],
                *speed_args, *extra]
     started_at = time.monotonic()

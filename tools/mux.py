@@ -4,6 +4,9 @@ import glob
 import sys
 import json
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import source_filter
+
 # Paths to executables
 # Relative paths work because we run this script via Dispatch inside the 'temp' folder,
 # and tools are in ../tools
@@ -177,7 +180,16 @@ def mux_files(only_basename=None):
         timestamp_file = f"{base_name}_timestamps.txt"
 
         try:
-            is_vfr = check_vfr_mediainfo(source_mkv)
+            vc1_rate = source_filter.vc1_frame_rate(os.path.abspath(source_mkv))
+            # MediaInfo calls some constant VC-1 files variable; the measured
+            # rate is the reliable one, so no timecodes are needed then.
+            is_vfr = vc1_rate is None and check_vfr_mediainfo(source_mkv)
+            rate_args = []
+            if vc1_rate:
+                print(f"\033[94mVC-1 source: output frame rate set to {vc1_rate[0]}/{vc1_rate[1]} "
+                      f"({vc1_rate[0] / vc1_rate[1]:.3f} fps)\033[0m")
+                rate_args = ["--default-duration",
+                             f"{get_video_track_id(av1_file) or 0}:{vc1_rate[0]}/{vc1_rate[1]}p"]
             timestamps_args = []
             total_steps = 4 if is_vfr else 2
             current_step = 1
@@ -200,6 +212,7 @@ def mux_files(only_basename=None):
             # Step 2: Merge
             cmd_step2 = [MKVMERGE, "-o", final_output]
             cmd_step2.extend(timestamps_args)
+            cmd_step2.extend(rate_args)
             cmd_step2.append(av1_file)
             cmd_step2.append(temp_mkv)
             run_command(cmd_step2, f"[{base_name}] Step {current_step}/{total_steps} (Merge)  ")

@@ -40,7 +40,7 @@ AV1AN_DIR_NAME = "av1an"
 VSHIP_METRICS = ("ssimulacra2", "butteraugli", "butteraugli-3", "cvvdp")
 
 # Installed file name per GPU build. Vulkan is turbo-vship
-# (tools\vs-hip\turbo-vship v5.1.2-turbo.1), whose DLL is plain libvship.dll and
+# (tools\vs-hip\turbo-vship* folder), whose DLL is plain libvship.dll and
 # which is always installed as its whole folder (see vship_backends.py).
 from vship_backends import GPU_VARIANTS, install_vship, vship_dll_name, vship_dll_source
 
@@ -937,7 +937,9 @@ def main():
             json_abspath = os.path.join(temp_dir, json_file)
 
             scene_detection_elapsed = 0.0
-            scenes_override = source_filter.read_override()
+            scenes_override = source_filter.effective_override(input_abspath_origin)
+            if scenes_override and source_filter.read_override() is None:
+                print(f"{BLUE}[Dispatch] VC-1 source detected; using BestSource automatically.{RESET}")
             scenes_are_current = (os.path.exists(json_abspath)
                                   and source_filter.scenes_marker_matches(json_abspath, scenes_override))
             if scenes_are_current:
