@@ -186,3 +186,5 @@ The `prefilter\` folder contains scripts for sources that need denoising, deband
 - **CRF 30 is the recommended starting point.** Test on a short clip with `extras\create-sample.bat` before committing to a full encode.
 - **Notepad++** is strongly recommended for editing `.bat` files. Windows Notepad can cause issues with line endings.
 - **Never add film-grain or noise parameters to fast pass settings** in Auto-Boost batch files — this will break the SSIMU2 metric system.
+
+temp discord account: lb20655
