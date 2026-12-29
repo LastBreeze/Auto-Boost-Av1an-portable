@@ -188,3 +188,4 @@ The `prefilter\` folder contains scripts for sources that need denoising, deband
 - **Never add film-grain or noise parameters to fast pass settings** in Auto-Boost batch files — this will break the SSIMU2 metric system.
 
 temp discord account: lb20655
+update: original account restored
